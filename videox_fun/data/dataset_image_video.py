@@ -876,6 +876,7 @@ class ImageVideoSafetensorsDataset(Dataset):
         self,
         ann_path,
         data_root=None,
+        exclude_keys=(),
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
@@ -883,6 +884,7 @@ class ImageVideoSafetensorsDataset(Dataset):
             dataset = json.load(open(ann_path))
 
         self.data_root = data_root
+        self.exclude_keys = frozenset(exclude_keys)
         self.dataset = dataset
         self.length = len(self.dataset)
         print(f"data scale: {self.length}")
@@ -908,17 +910,19 @@ class ImageVideoSafetensorsDataset(Dataset):
             and file_path.endswith(".safetensors")
             and os.path.exists(self._resolve_path(file_path))
         ):
-            return load_file(self._resolve_path(file_path))
+            tensors = load_file(self._resolve_path(file_path))
+            return {key: value for key, value in tensors.items() if key not in self.exclude_keys}
 
         # Per-tensor mode: iterate over every ``.safetensors`` entry in the
         # JSON record and merge their contents into a single state dict.
         state_dict = {}
         for key, value in item.items():
-            if key == "file_path":
+            if key == "file_path" or key in self.exclude_keys:
                 continue
             if isinstance(value, str) and value.endswith(".safetensors"):
                 tensor_path = self._resolve_path(value)
-                state_dict.update(load_file(tensor_path))
+                tensors = load_file(tensor_path)
+                state_dict.update({name: tensor for name, tensor in tensors.items() if name not in self.exclude_keys})
         return state_dict
 
 

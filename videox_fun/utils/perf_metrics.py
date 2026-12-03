@@ -1,7 +1,7 @@
 """Environment-gated inference and training metrics for `videox_fun`.
 
-This module is instrumentation only: it times, it never computes. Nothing here touches a tensor that feeds a
-model, so a run with metrics on and a run with metrics off produce bit-identical outputs.
+This module times execution and estimates FLOPs from model and tensor metadata. Instrumentation leaves
+model inputs and outputs unchanged.
 
 It is off unless `VIDEOX_PERF` is set, and "off" is literal: [`install`] and [`install_training`] return on their
 first line, nothing is wrapped and no hook is registered, so a default run pays nothing at all. `import videox_fun`
@@ -25,7 +25,10 @@ per step, two under CFG -- without the loop itself being touched.
 
 The training half is [`install_training`], and it hangs off `accelerate` rather than off this repo's scripts,
 because `Accelerator` is the one thing all of them have in common; see its docstring for the phase model. It adds
-no synchronize at all.
+no synchronize at all. ZeRO-2 reports DeepSpeed engine backward in `phases_s.bwd` and the engine
+update in `phases_s.opt`. `throughput.dit_s` accumulates forward plus backward on this rank. MiniMax-H3 SP
+reports `throughput.tokens` as the job-wide sample-weighted mean packed length of its measured microbatches.
+The trainer reuses its T2V-mix gather for these counts. Local FLOPs still use each forward's actual shape.
 
 Environment variables:
     VIDEOX_PERF: `1` for a per-request (inference) or per-window (training) summary plus an exit summary, `2` to
@@ -60,10 +63,13 @@ import functools
 import json
 import logging
 import os
+import re
 import statistics
 import sys
 import threading
 import time
+from dataclasses import dataclass
+from math import prod
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -76,11 +82,16 @@ _PEAK_TFLOPS_BF16 = {
     "A800": 312.0,
     "H100": 989.0,
     "H800": 989.0,
-    "H200": 989.0,
+    "H200": 989.46,
+    "B200": 2250.0,
+    "B300": 2250.0,
+    "RTX PRO 5000 72GB Blackwell": 267.75,
     "H20": 148.0,
     "L40S": 362.0,
     "L20": 119.5,
     "RTX 4090": 165.2,
+    "ZW810E": 123.0,  # Historical table convention.
+    "M890P": 415.0,  # Historical table convention.
 }
 
 logger = logging.getLogger("videox_fun.perf")
@@ -271,7 +282,7 @@ class _MetricsState:
             return None
         name = torch.cuda.get_device_name(device)
         for key, value in _PEAK_TFLOPS_BF16.items():
-            if key in name:
+            if re.search(re.escape(key) + r"(?![A-Za-z0-9])", name, re.IGNORECASE):
                 return value
         return None
 
@@ -984,10 +995,148 @@ _TRAIN_INSTALLED = False
 _TRAIN: Optional["_TrainState"] = None
 
 
+# Dense training FLOPs count one multiply-add as two operations. The model includes logical GEMMs and
+# attention matmuls on the unsharded sample. It excludes norms, activations, bias, collectives and SP padding.
+# HFU estimates replay as one forward through each checkpointed region.
+@dataclass
+class ForwardWork:
+    modules: dict
+    attention: int
+    replay: int
+
+    @property
+    def total(self):
+        return sum(self.modules.values())
+
+
+def wan_work(cfg, sequence, *, patch_rows, image_rows, time_rows, batch=1,
+             checkpoint=False, attention=True):
+    """Wan2.1/2.2 dense blocks, including the active expert of a split checkpoint."""
+    d, ff, layers = cfg.dim, cfg.ffn_dim, cfg.num_layers
+    text, patch = cfg.text_len, prod(cfg.patch_size)
+    keys = text + image_rows
+    sq = 4 * d * layers * sequence * sequence if attention else 0
+    cross = 4 * d * layers * sequence * keys if attention else 0
+    blocks = {
+        "self_qkvo": 2 * layers * sequence * 4 * d * d,
+        "self_attention": sq,
+        "cross_qo": 2 * layers * sequence * 2 * d * d,
+        "cross_text_kv": 2 * layers * text * 2 * d * d,
+        "cross_image_kv": 2 * layers * image_rows * 2 * d * d,
+        "cross_attention": cross,
+        "ffn": 2 * layers * sequence * 2 * d * ff,
+    }
+    head = 2 * sequence * d * cfg.out_dim * patch
+    replay = batch * (sum(blocks.values()) + head) if checkpoint else 0
+    modules = dict(blocks,
+                   patch_input=2 * patch_rows * cfg.in_dim * patch * d,
+                   text_input=2 * text * (cfg.text_dim * d + d * d),
+                   image_input=2 * image_rows * 1280 * (1280 + d),
+                   time=2 * time_rows * (cfg.freq_dim * d + 7 * d * d),
+                   head=head)
+    return ForwardWork({k: batch * v for k, v in modules.items()}, batch * (sq + cross), replay)
+
+
+def h3_work(cfg, sequence, *, video, audio, text, timesteps, batch=1,
+            checkpoint=False, refiner_checkpoint=False, attention=True):
+    """MiniMax-H3 FL2VA dense attention, one shared timestep table per forward."""
+    d, ff = cfg.hidden_size, cfg.ffn_dim
+    inner = cfg.num_attention_heads * cfg.attention_head_dim
+    video_dim = cfg.in_channels * prod(cfg.patch_size)
+    audio_dim, td = cfg.audio_in_channels, cfg.time_embed_dim
+    main, refiner = cfg.num_layers, cfg.num_refiner_layers
+    # AdaLN is evaluated once per distinct timestep, even for batch > 1.
+    adaln = 2 * main * timesteps * td * (6 * 3 * d)
+    def block(rows, count):
+        projections = 2 * batch * count * rows * 4 * d * inner
+        swiglu = 2 * batch * count * rows * 3 * d * ff
+        core = 4 * batch * count * inner * rows * rows if attention else 0
+        return projections, swiglu, core
+
+    qkvo, mlp, core = block(sequence, main)
+    ref_qkvo, ref_mlp, ref_core = block(text, refiner)
+    modules = {
+        "main_qkvo": qkvo, "main_swiglu": mlp, "main_attention": core, "main_adaln": adaln,
+        "refiner_qkvo": ref_qkvo, "refiner_swiglu": ref_mlp, "refiner_attention": ref_core,
+        "video_input": 2 * batch * video * video_dim * d,
+        "audio_input": 2 * batch * audio * audio_dim * d,
+        "text_input": 2 * batch * text * cfg.text_dim * d,
+        "time": 2 * timesteps * cfg.time_embed_hidden_dim * (cfg.freq_dim + td),
+        "output_adaln": 2 * timesteps * td * 2 * d,
+        "heads": 2 * batch * sequence * d * (video_dim + audio_dim),
+    }
+    replay = (qkvo + mlp + core + adaln if checkpoint else 0)
+    if refiner_checkpoint:
+        replay += ref_qkvo + ref_mlp + ref_core
+    return ForwardWork(modules, core + ref_core, replay)
+
+
+def forward_work(model, args, kwargs, attention):
+    """Read tensor metadata only. Return (family, shape, work) for a known model.
+
+    A known family with an unsupported layout is explicitly unpriced. Other
+    model families retain the generic estimator in perf_metrics.
+    """
+    def arg(name, index):
+        return kwargs[name] if name in kwargs else args[index] if index < len(args) else None
+
+    name = type(model).__name__
+    if name == "MiniMaxH3Transformer3DModel":
+        hidden, audio, text = arg("hidden_states", 0), arg("audio_hidden_states", 1), arg("encoder_hidden_states", 2)
+        tags, time = arg("token_tags", 5), arg("timestep", 3)
+        if any(x is None for x in (hidden, audio, text, tags, time)):
+            return name, None, None
+        batch, video = hidden.shape[:2]
+        sequence = tags.numel()
+        shape = (sequence, batch)
+        if sequence != video + audio.shape[1] + text.shape[1] or (arg("attention_kwargs", 10) or {}).get("vsa_segments") is not None:
+            return name, shape, None
+        work = h3_work(model.config, sequence, video=video, audio=audio.shape[1], text=text.shape[1],
+                       timesteps=time.numel(), batch=batch, checkpoint=model.gradient_checkpointing,
+                       refiner_checkpoint=model.token_refiner.gradient_checkpointing, attention=attention)
+        return name, shape, work
+    if name in ("WanTransformer3DModel", "Wan2_2Transformer3DModel"):
+        hidden, time, sequence, image = arg("x", 0), arg("t", 1), arg("seq_len", 3), arg("clip_fea", 4)
+        if hidden is None or time is None or not isinstance(sequence, int):
+            return name, None, None
+        batch = len(hidden)
+        shape = (sequence, batch)
+        if (tuple(model.window_size) != (-1, -1)
+                or any(arg(k, i) is not None for k, i in (("y_camera", 6), ("full_ref", 7), ("subject_ref", 8)))):
+            return name, shape, None
+        # These trainers use a single fixed latent grid per local batch.
+        grid = hidden.shape[-3:] if hasattr(hidden, "shape") else hidden[0].shape[-3:]
+        rows = prod(n // p for n, p in zip(grid, model.patch_size))
+        if rows != sequence or (not hasattr(hidden, "shape") and any(x.shape[-3:] != grid for x in hidden)):
+            return name, shape, None
+        work = wan_work(model, sequence, patch_rows=rows, image_rows=image.shape[-2] if image is not None else 0,
+                        time_rows=1 if time.ndim == 1 else sequence, batch=batch,
+                        checkpoint=model.gradient_checkpointing, attention=attention)
+        return name, shape, work
+    return None, None, None
+
+
+def job_rates(ranks, sp, peak_per_card):
+    """Sum unique work and use the longest accumulated fwd+bwd window.
+
+    Each tuple is (full-sample useful FLOPs, replay FLOPs, DiT seconds) on a
+    rank. Each SP replica reports the same full logical sample.
+    """
+    if not ranks or sp < 1 or len(ranks) % sp or any(t <= 0 for _, _, t in ranks):
+        raise ValueError("Incomplete DiT timing window or invalid SP degree")
+    useful = sum(u for u, _, _ in ranks) / sp
+    replay = sum(r for _, r, _ in ranks) / sp
+    elapsed = max(t for _, _, t in ranks)
+    rate = useful / elapsed / 1e12
+    peak = len(ranks) * peak_per_card if peak_per_card else None
+    return rate, rate / peak if peak else None, (useful + replay) / elapsed / 1e12 / peak if peak else None
+
+
 class _StepAccum:
     """Phase timings of one global step, accumulated over however many micro-steps it spans."""
 
-    __slots__ = ("index", "t0", "total_s", "stages", "micro_steps", "tokens", "samples", "fwd_calls")
+    __slots__ = ("index", "t0", "total_s", "stages", "micro_steps", "tokens", "samples", "fwd_calls",
+                 "forward_calls", "token_sum_job", "sample_count_job")
 
     def __init__(self, index: int, t0: float):
         self.index = index
@@ -1000,6 +1149,9 @@ class _StepAccum:
         self.tokens: Optional[int] = None
         self.samples = 0
         self.fwd_calls = 0
+        self.forward_calls = []
+        self.token_sum_job = 0
+        self.sample_count_job = 0
 
     def add(self, name: str, start, end) -> None:
         stat = self.stages.get(name)
@@ -1033,6 +1185,7 @@ class _TrainState:
         # *processes*, which hold their own copy of this module and never reach any of this.
         self.depth = 0
         self.in_backward = False
+        self.zero2_engine = None
         self.step_owner: Optional[int] = None
 
         self.head_open = False
@@ -1185,7 +1338,10 @@ class _TrainState:
             "tokens": step.tokens,
             "samples": step.samples,
             "fwd_calls": step.fwd_calls,
+            "forward_calls": step.forward_calls,
         }
+        if step.sample_count_job:
+            record.update(token_sum_job=step.token_sum_job, sample_count_job=step.sample_count_job)
         self.window.append(record)
         if not record["warmup"]:
             self.measured_step_s.append(step.total_s)
@@ -1332,12 +1488,24 @@ class _TrainState:
             "micro_steps": statistics.fmean([entry["micro_steps"] for entry in measured]),
             "overrun_s": statistics.fmean([entry["overrun_s"] for entry in measured]),
         }
+        if self.zero2_engine is not None:
+            record["backward_timing"] = "zero2_engine_backward_step_split"
         device = self.device
         if device is not None:
             record["device"] = str(device)
             record["peak_alloc_bytes"] = torch.cuda.max_memory_allocated(device)
             record["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
-        record["throughput"] = self._throughput(measured)
+        throughput = self._throughput(measured)
+        if throughput is not None and any("sample_count_job" in entry for entry in measured):
+            if "tokens" in throughput:
+                throughput["tokens_local"] = throughput.pop("tokens")
+            # Native diagnostics can emit a warmup-only window. Publish the job
+            # mean only when every measured step has counts from the trainer.
+            if all(not entry["warmup"] and entry.get("sample_count_job", 0) for entry in measured):
+                tokens = sum(entry["token_sum_job"] for entry in measured)
+                samples = sum(entry["sample_count_job"] for entry in measured)
+                throughput.update(tokens=tokens / samples, token_sum_job=tokens, sample_count_job=samples)
+        record["throughput"] = throughput
         if self.total_steps:
             remaining = max(0, self.total_steps - window[-1]["step"] - 1)
             record["eta_s"] = remaining * record["step_s_p50"]
@@ -1363,31 +1531,10 @@ class _TrainState:
         divide by are reported as `wall_s` and `priced_s`, so that either rate can be checked against the record it
         came from. They differ only by the steps that carried no token count.
 
-        The cost model is `2 * params * tokens` for the linear layers plus a separate quadratic term for core
-        attention, read from the model's projection widths by [`_attn_widths`]. The split is Megatron's: it multiplies
-        its per-token terms by the token count and its `self_attn_core_term` by the sum of the squared lengths,
-        because one grows linearly in the sequence and the other quadratically. Folding attention into a parameter
-        count, as this used to, understates a 28k-token video step by about two thirds and an 8k-token one by about a
-        third -- which is why the old figure could not be used to compare two runs at different lengths, whatever its
-        docstring claimed. When the widths cannot be read the attention term is dropped and `flops_coef_reason` says
-        so; the figure is then the old lower bound.
-
-        The linear half is priced from parameters, and that is loose in the opposite direction: it charges every
-        weight against every latent token, while the cross-attention key and value projections run on the few hundred
-        text tokens and the timestep and text embeddings on fewer still. On Wan that is worth about a fifth of the
-        linear half, which the attention term now dwarfs.
-
-        Two utilizations are reported and they are not interchangeable. `mfu` counts the forward and backward the
-        model needs; `hfu` also counts the forward that gradient checkpointing recomputes. `tflops` pairs with the
-        first and `hw_tflops` with the second, so that either rate divided by `peak_tflops` reproduces its own
-        utilization. See [`flops_coef`] for why the two are kept apart.
-
-        Two widths matter and they are not the same. `samples` is what this rank alone consumed, and it is reported
-        as such: under sequence parallel one sample is spread over several ranks, so summing it across the world
-        would claim several times the samples that were actually trained on. The FLOPs rate is instead reported for
-        the whole job -- the local cost times the data-parallel width -- because that is the figure the aggregate
-        peak below is comparable against. Under plain FSDP or DDP, where every rank holds its own samples, the two
-        multiplications cancel and the MFU is exactly the per-device one.
+        Wan and MiniMax-H3 price each forward at its own modality lengths.
+        Known unsupported layouts leave the window unpriced. Other families
+        retain the parameter-based estimate. Rank-local rates project this rank
+        over DP. H3 SP reports the measured job sequence length separately from these local FLOPs inputs.
         """
         wall_s = sum(entry["total_s"] for entry in measured)
         if wall_s <= 0:
@@ -1400,33 +1547,74 @@ class _TrainState:
             "wall_s": wall_s,
             "dp": dp,
         }
+        calls = [call for entry in measured for call in entry["forward_calls"]]
+        if all(entry["forward_calls"] for entry in measured) and all(shape is not None for _, shape, _ in calls):
+            sample_count = sum(batch for _, (_, batch), _ in calls)
+            if sample_count:
+                token_sum = sum(tokens * batch for _, (tokens, batch), _ in calls)
+                result.update(token_sum_local=token_sum, sample_count_local=sample_count,
+                              tokens=token_sum / sample_count)
         priced = [entry for entry in measured if entry["tokens"] and entry["samples"]]
         priced_s = sum(entry["total_s"] for entry in priced)
         if not (priced and priced_s > 0 and self.dit_params):
             return result
         coef, hw_coef, reason = self.flops_coef()
-        linear = 0.0
-        attention = 0.0
-        for entry in priced:
-            tokens = entry["tokens"]
-            linear += 2.0 * self.dit_params * tokens * entry["samples"]
-            attention += _attn_flops(self.attn_widths, tokens, self.text_tokens) * entry["samples"]
-        per_forward = linear + attention
+        modules = collections.Counter()
+        per_forward = attention = replay = 0
+        if len(priced) != len(measured) or "token_sum_local" not in result:
+            return result
+        modeled = all(family for family, _, _ in calls) and self.state.dit_params_override is None
+        if ((self.state.dit_params_override is None and any(family for family, _, _ in calls) and not modeled)
+                or (modeled and any(work is None for _, _, work in calls))):
+            result["flops_model"] = "unsupported layout"
+            return result
+        for _, (tokens, batch), work in calls:
+            if modeled:
+                modules.update(work.modules)
+                per_forward += work.total
+                attention += work.attention
+                replay += work.replay
+            else:
+                core = _attn_flops(self.attn_widths, tokens, self.text_tokens) * batch
+                per_forward += 2 * self.dit_params * tokens * batch + core
+                attention += core
         flops_total = coef * per_forward
-        hw_flops_total = hw_coef * per_forward
+        if modeled:
+            # Frozen linear weights skip dW, but both attention operands still require gradients.
+            if coef == 2.0 and self.coef_override is None:
+                flops_total += attention
+            if self.coef_override is not None:
+                replay = 0
+            hw_flops_total = flops_total + replay
+            reason = "module GEMM + attention; checkpoint-region replay estimate"
+            if coef == 2.0 and self.coef_override is None:
+                reason += "; frozen-base approximation (adapter GEMMs excluded)"
+            if self.coef_override is not None:
+                reason += f"; coefficient override {coef:g}"
+        else:
+            hw_flops_total = hw_coef * per_forward
+        result.update(flops_model="modules_v1" if modeled else "parameter_estimate",
+                      forward_flops_by_module=dict(modules), useful_flops_local=flops_total,
+                      replay_flops_local=hw_flops_total - flops_total)
         achieved = flops_total * dp / priced_s / 1e12
         hw_achieved = hw_flops_total * dp / priced_s / 1e12
+        # The same work priced against only the forward+backward segments of the same priced steps, so the step's
+        # fixed costs (dataloader wait, VAE, text encoder, tail) do not dilute the rate -- the DiT-only pair of
+        # `mfu`/`tflops`. The two clocks relate by `priced_s / dit_s`, so step rate times that ratio is this rate.
+        complete = all(e["phases"].get("fwd", 0) > 0 and e["phases"].get("bwd", 0) > 0 for e in priced)
+        dit_s = sum(e["phases"]["fwd"] + e["phases"]["bwd"] for e in priced) if complete else 0.0
+        dit_achieved = flops_total * dp / dit_s / 1e12 if dit_s > 0 else None
+        dit_hw_achieved = hw_flops_total * dp / dit_s / 1e12 if dit_s > 0 else None
         per_device_peak = self.state.peak_tflops(self.device)
         peak = per_device_peak * self.state.world_size if per_device_peak else None
         result.update(
             {
                 "params": self.dit_params,
                 "trainable": self.dit_trainable,
-                "tokens": statistics.fmean([entry["tokens"] for entry in priced]),
                 "priced_steps": len(priced),
                 "priced_s": priced_s,
                 "flops_coef": coef,
-                "flops_coef_hw": hw_coef,
+                "flops_coef_hw": hw_flops_total / per_forward,
                 "flops_coef_reason": reason,
                 "flops_per_step": flops_total / len(priced),
                 # What share of the figure is the quadratic term, so that a reader can see how much of it rests on
@@ -1436,6 +1624,10 @@ class _TrainState:
                 "tflops": achieved,
                 "hw_tflops": hw_achieved,
                 "peak_tflops": peak,
+                "dit_s": dit_s,
+                "dit_tflops": dit_achieved,
+                "dit_mfu": (dit_achieved / peak) if dit_achieved and peak else None,
+                "dit_hfu": (dit_hw_achieved / peak) if dit_hw_achieved and peak else None,
                 "mfu": (achieved / peak) if peak else None,
                 "hfu": (hw_achieved / peak) if peak else None,
             }
@@ -1465,6 +1657,22 @@ class _TrainState:
             logger.warning(f"[Perf] failed to report the training summary: {error!r}")
 
 
+# Where the sequence-parallel degree lives. Training initializes the *vendored* state -- `train_sp.py` calls
+# `initialize_sequence_parallel_state`, which only writes a module-global `COMM_INFO` (`nccl_info.sp_size`) -- in the
+# turbox copy here, or the paifuser / xfuser copy of the same file elsewhere, so those come first. The coordinator
+# accessors under `...distributed.parallel_state` read a different object entirely (`_SP`, built by
+# `initialize_model_parallel`, which only the inference ulysses/ring path runs); asked under training SP they raise
+# "pipeline model parallel group is not initialized" instead of answering, which is what made an sp-only probe a
+# silent no-op and left the SP rows billing each shard sp_size times over.
+_SP_STATE_MODULES = (
+    "turbox.videox_fun.sp.parallel_states",
+    "paifuser.xfuser.core.long_ctx_attention.sequence_parallel.parallel_states",
+    "xfuser.core.long_ctx_attention.sequence_parallel.parallel_states",
+    "paifuser.xfuser.core.distributed.parallel_state",
+    "xfuser.core.distributed.parallel_state",
+)
+
+
 def _dp_degree(state: _MetricsState) -> int:
     """How many ranks hold *different* samples on a step.
 
@@ -1472,17 +1680,25 @@ def _dp_degree(state: _MetricsState) -> int:
     computing a slice of its tokens; data parallel gives each group its own samples. Only the latter multiplies the
     samples a step trains on, so it is the only one the throughput may be scaled by.
 
-    xfuser is asked rather than assumed, and only if it is already imported: reaching into `sys.modules` avoids
-    importing it in a run that does not use it, and the query is guarded because the accessor raises before the
-    parallel state is initialized.
+    The parallel libraries are asked rather than assumed, and only where they are already imported: reading
+    `sys.modules` avoids importing one in a run that does not use it. Every query is guarded because the accessors
+    raise before the groups exist, and a first answer above 1 wins -- with no SP anywhere they all resolve to 1 and
+    plain FSDP/DDP keep reporting the whole world as data parallel.
     """
     sp = 1
-    module = sys.modules.get("xfuser.core.distributed.parallel_state")
-    if module is not None:
+    for name in _SP_STATE_MODULES:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
         try:
-            sp = max(1, int(module.get_sequence_parallel_world_size()))
+            # The vendored states store a COMM_INFO instance; the coordinator modules expose an accessor.
+            info = getattr(module, "nccl_info", None)
+            degree = info.sp_size if info is not None else module.get_sequence_parallel_world_size()
+            if int(degree) > 1:
+                sp = int(degree)
+                break
         except Exception:
-            sp = 1
+            continue
     return max(1, state.world_size // sp)
 
 
@@ -1534,12 +1750,19 @@ def _wrap_model_method(fn, stage: str, capture_tokens: bool = False):
         train.close_head(start[0])
         shape = _infer_tokens(self, args, kwargs) if capture_tokens else None
         train.depth += 1
+        succeeded = False
         try:
-            return fn(self, *args, **kwargs)
+            output = fn(self, *args, **kwargs)
+            succeeded = True
+            return output
         finally:
             train.depth -= 1
             step = train.current()
             step.add(stage, start, _mark(train.device))
+            if capture_tokens and succeeded:
+                family, module_shape, work = forward_work(self, args, kwargs, train.state.attn_flops)
+                shape = module_shape or shape
+                step.forward_calls.append((family, shape, work))
             if shape is not None:
                 if step.tokens is None:
                     step.tokens = shape[0]
@@ -1652,6 +1875,26 @@ def _wrap_accumulate(fn):
     return accumulate
 
 
+def _wrap_zero2_engine_phase(fn, *, phase):
+    @functools.wraps(fn)
+    def timed(engine, *args, **kwargs):
+        train = _TRAIN
+        if train is None or not train.in_backward or train.zero2_engine is not engine:
+            return fn(engine, *args, **kwargs)
+        # Older Accelerate versions call engine.step even on accumulation-only microbatches.
+        if phase == "opt" and not engine.is_gradient_accumulation_boundary():
+            return fn(engine, *args, **kwargs)
+        device = train.device
+        start = _mark(device)
+        try:
+            return fn(engine, *args, **kwargs)
+        finally:
+            train.current().add(phase, start, _mark(device))
+
+    timed._videox_perf = True
+    return timed
+
+
 def _wrap_backward(fn):
     @functools.wraps(fn)
     def backward(self, *args, **kwargs):
@@ -1660,14 +1903,24 @@ def _wrap_backward(fn):
             return fn(self, *args, **kwargs)
         train.accelerator = self
         device = train.device
-        start = _mark(device)
-        train.close_head(start[0])
+        engine = getattr(getattr(self, "deepspeed_engine_wrapped", None), "engine", None)
+        if engine is not train.zero2_engine:
+            train.zero2_engine = None
+            if engine is not None and engine.zero_optimization_stage() == 2:
+                for method, phase in (("backward", "bwd"), ("step", "opt")):
+                    owner = next(cls for cls in type(engine).__mro__ if method in vars(cls))
+                    _patch_method(owner, method, functools.partial(_wrap_zero2_engine_phase, phase=phase))
+                train.zero2_engine = engine
+        # Accelerate can invoke both methods inside backward(). Only their individual spans count.
+        start = _mark(device) if train.zero2_engine is None else None
+        train.close_head(start[0] if start is not None else time.perf_counter())
         train.in_backward = True
         try:
             return fn(self, *args, **kwargs)
         finally:
             train.in_backward = False
-            train.current().add("bwd", start, _mark(device))
+            if start is not None:
+                train.current().add("bwd", start, _mark(device))
 
     backward._videox_perf = True
     return backward
@@ -1692,12 +1945,18 @@ def _wrap_clip(fn):
     return clip_grad_norm_
 
 
-def _wrap_optimizer_step(fn):
+def _wrap_optimizer_step(fn, *, deepspeed=False):
     @functools.wraps(fn)
     def step(self, *args, **kwargs):
         train = _TRAIN
         if train is None:
             return fn(self, *args, **kwargs)
+        if deepspeed and train.zero2_engine is not None:
+            # Accelerate's outer optimizer is a no-op, but owns the existing window boundary.
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                train.note_optimizer_step(self, time.perf_counter())
         device = train.device
         start = _mark(device)
         try:
@@ -1755,8 +2014,25 @@ def _patch_accelerate() -> int:
     else:
         # It overrides `step` with a no-op, deepspeed having done the stepping inside `backward`, so the base class
         # patch above never runs for it and it needs its own to mark the boundary.
-        patched += _patch_method(DeepSpeedOptimizerWrapper, "step", _wrap_optimizer_step)
+        patched += _patch_method(DeepSpeedOptimizerWrapper, "step", functools.partial(_wrap_optimizer_step, deepspeed=True))
     return patched
+
+
+def gather_h3_sp_t2v_share(accelerator, is_t2v: bool, *, tokens_per_sample: int,
+                           batch_size: int, group_leader: bool) -> float:
+    """Share H3's existing logging gather between the T2V mix and packed-length metrics."""
+    # Inputs are replicated within each SP group. Its leader counts the samples
+    # once. Use the same gather shape even if only some ranks enabled metrics.
+    samples = batch_size if group_leader else 0
+    counts = torch.tensor([[int(is_t2v), samples * tokens_per_sample, samples]],
+                          dtype=torch.int64, device=accelerator.device)
+    gathered = accelerator.gather(counts)
+    t2v_ranks, token_sum, sample_count = gathered.sum(dim=0).tolist()
+    if _TRAIN is not None:
+        step = _TRAIN.current()
+        step.token_sum_job += token_sum
+        step.sample_count_job += sample_count
+    return t2v_ranks / gathered.shape[0]
 
 
 def _format_train_window(state: _MetricsState, record: Dict[str, Any]) -> str:
@@ -1778,6 +2054,8 @@ def _format_train_window(state: _MetricsState, record: Dict[str, Any]) -> str:
     throughput = record.get("throughput")
     if throughput:
         parts.append(f"{throughput['samples_per_s']:.3f} samples/s (local, dp={throughput['dp']})")
+        if "sample_count_job" in throughput:
+            parts.append(f"{throughput['tokens']:.2f} tokens/sample (job, {throughput['sample_count_job']} samples)")
     if "peak_alloc_bytes" in record:
         gib = 1024.0 ** 3
         parts.append(

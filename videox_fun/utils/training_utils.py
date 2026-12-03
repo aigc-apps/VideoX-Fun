@@ -1,4 +1,5 @@
 """Training optimizer, precision, and checkpoint utilities."""
+import contextvars
 import errno
 import functools
 import gc
@@ -13,6 +14,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from weakref import WeakKeyDictionary, ref
 
@@ -33,43 +35,10 @@ def _remove_prefix(text, prefix):
     return text[len(prefix):] if prefix and text.startswith(prefix) else text
 
 
-def checkpoint_fingerprint(path):
-    """Content identity for a frozen model source, without loading tensor payloads.
-
-    Include the index and config when present. Stream the actual weights so an
-    in-place replacement is detected even if filenames and sizes are unchanged.
-    Paths are relative, allowing an identical checkpoint to be moved.
-    """
-    path = Path(path)
-    if path.is_dir():
-        files = safetensor_checkpoint_files(path)
-        if files is None:
-            index = path / "diffusion_pytorch_model.bin.index.json"
-            files = ([path / name for name in sorted(set(json.loads(index.read_text())["weight_map"].values()))]
-                     if index.exists() else [path / "diffusion_pytorch_model.bin"])
-        files = [Path(name) for name in files]
-        files += [file for file in (path / "config.json", path / "diffusion_pytorch_model.safetensors.index.json",
-                                   path / "diffusion_pytorch_model.bin.index.json") if file.is_file()]
-    else:
-        files = [path]
-    result = []
-    for file in sorted(set(files)):
-        before = file.stat()
-        digest = hashlib.sha256()
-        with file.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(8 * 1024**2), b""):
-                digest.update(chunk)
-        after = file.stat()
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise RuntimeError(f"Checkpoint source changed while hashing: {file}")
-        result.append({"name": file.relative_to(path).as_posix() if path.is_dir() else "weights",
-                       "size": after.st_size, "sha256": digest.hexdigest()})
-    return result
-
-
 def save_diffusers_state_dict(state_dict, model, output_dir, max_shard_size=5 * 1024**3, *, dtype=None):
-    """Save weights in bounded-size standard Diffusers shards.
+    """Save standard Diffusers shards, targeting the requested maximum size.
 
+    An individual tensor larger than the target occupies its own shard.
     Consume the gathered dictionary as shards are written, avoiding a second
     full-model serialization buffer. Floating dtypes are preserved unless
     ``dtype`` is supplied; integer and boolean buffers are never cast.
@@ -83,8 +52,6 @@ def save_diffusers_state_dict(state_dict, model, output_dir, max_shard_size=5 * 
     groups, group_bytes, total_bytes = [[]], 0, 0
     for key, value in state_dict.items():
         size = value.numel() * (torch.empty((), dtype=dtype).element_size() if dtype is not None and value.is_floating_point() else value.element_size())
-        if size > max_shard_size:
-            raise ValueError(f"{key} exceeds the checkpoint shard size")
         if groups[-1] and group_bytes + size > max_shard_size:
             groups.append([])
             group_bytes = 0
@@ -129,7 +96,7 @@ def read_diffusers_state_dict(directory):
 
 
 def load_diffusers_checkpoint(model_cls, model_name, checkpoint, torch_dtype, *, subfolder=None):
-    """Validate all tensors before loading one model; partial/LoRA files are rejected."""
+    """Validate required tensors before loading a full model; extra tensors are allowed."""
     if checkpoint is None:
         raise ValueError("A full model checkpoint is required")
     checkpoint = Path(checkpoint)
@@ -161,7 +128,7 @@ def load_diffusers_checkpoint(model_cls, model_name, checkpoint, torch_dtype, *,
         else:
             state = torch.load(path, map_location="cpu", weights_only=True)
             state = state.get("state_dict", state)
-            shapes = {key: tuple(value.shape) for key, value in state.items()}
+            shapes = {key: tuple(value.shape) for key, value in state.items() if isinstance(value, torch.Tensor)}
         for key, shape in shapes.items():
             if key in found:
                 raise ValueError(f"Duplicate checkpoint tensor: {key}")
@@ -171,7 +138,7 @@ def load_diffusers_checkpoint(model_cls, model_name, checkpoint, torch_dtype, *,
     missing = sorted(expected.keys() - found.keys())
     unexpected = sorted(found.keys() - expected.keys())
     mismatched = [key for key in expected.keys() & found.keys() if expected[key] != found[key]]
-    if missing or unexpected or mismatched or (weight_map is not None and set(weight_map) != set(found)):
+    if missing or mismatched or (weight_map is not None and set(weight_map) != set(found)):
         raise ValueError(
             f"Incomplete or incompatible full checkpoint {checkpoint}: "
             f"missing={missing[:5]}, unexpected={unexpected[:5]}, shape_mismatch={mismatched[:5]}"
@@ -180,7 +147,7 @@ def load_diffusers_checkpoint(model_cls, model_name, checkpoint, torch_dtype, *,
         model, info = model_cls.from_pretrained(
             checkpoint, low_cpu_mem_usage=True, torch_dtype=torch_dtype, output_loading_info=True,
         )
-        if any(info.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+        if any(info.get(key) for key in ("missing_keys", "mismatched_keys", "error_msgs")):
             raise ValueError(f"Checkpoint could not be loaded completely: {info}")
         return model
     # A standalone file needs the base config/precision contract. Only this path
@@ -190,7 +157,7 @@ def load_diffusers_checkpoint(model_cls, model_name, checkpoint, torch_dtype, *,
     )
     if state is None:
         state = load_file(str(checkpoint))
-    model.load_state_dict(state, strict=True)
+    model.load_state_dict(state, strict=False)
     return model
 
 
@@ -222,12 +189,12 @@ def is_complete_diffusers_checkpoint(model_cls, path, base_config):
     with init_empty_weights():
         expected_model = model_cls.from_config(base_config)
         candidate_model = model_cls.from_config(model_cls.load_config(path))
-    configs = [dict(model.config) for model in (expected_model, candidate_model)]
-    if json.dumps({k: v for k, v in configs[0].items() if not k.startswith("_")}, sort_keys=True) != json.dumps(
-        {k: v for k, v in configs[1].items() if not k.startswith("_")}, sort_keys=True
-    ):
-        return False
     expected = {key: tuple(value.shape) for key, value in expected_model.state_dict().items()}
+    candidate = {key: tuple(value.shape) for key, value in candidate_model.state_dict().items()}
+    # Ignore configuration metadata differences, but require the candidate to
+    # retain the base architecture and supply its own additional parameters.
+    if any(candidate.get(key) != shape for key, shape in expected.items()):
+        return False
     found = {}
     for filename in files:
         with safe_open(filename, framework="pt", device="cpu") as reader:
@@ -235,7 +202,7 @@ def is_complete_diffusers_checkpoint(model_cls, path, base_config):
                 if key in found:
                     return False
                 found[key] = tuple(reader.get_slice(key).get_shape())
-    return found == expected
+    return all(found.get(key) == shape for key, shape in candidate.items())
 
 
 def copy_diffusers_checkpoint(model, path, weight_dtype, *, strip_prefix=None, state_dict_key=None):
@@ -254,8 +221,14 @@ def copy_diffusers_checkpoint(model, path, weight_dtype, *, strip_prefix=None, s
                 state_dict = state_dict.get(state_dict_key, state_dict)
         if strip_prefix:
             state_dict = {_remove_prefix(key, strip_prefix): value for key, value in state_dict.items()}
-        missing, unexpected = model.load_state_dict(state_dict, strict=True)
+        expected_shapes = {key: tuple(value.shape) for key, value in model.state_dict().items()}
+        found_shapes = {key: tuple(value.shape) for key, value in state_dict.items() if isinstance(value, torch.Tensor)}
+        if any(found_shapes.get(key) != shape for key, shape in expected_shapes.items()):
+            raise ValueError(f"Incomplete or incompatible full transformer checkpoint: {path}")
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
         del state_dict
+        if missing:
+            raise ValueError(f"Incomplete transformer checkpoint {path}: missing={missing[:3]}")
     else:
         destination = model.state_dict()
         found_shapes = {}
@@ -266,7 +239,8 @@ def copy_diffusers_checkpoint(model, path, weight_dtype, *, strip_prefix=None, s
                     if key in found_shapes:
                         raise ValueError(f"Duplicate transformer key: {key}")
                     found_shapes[key] = tuple(reader.get_slice(source_key).get_shape())
-        if found_shapes != {key: tuple(value.shape) for key, value in destination.items()}:
+        expected_shapes = {key: tuple(value.shape) for key, value in destination.items()}
+        if any(found_shapes.get(key) != shape for key, shape in expected_shapes.items()):
             raise ValueError(f"Incomplete or incompatible full transformer checkpoint: {path}")
         seen, unexpected = set(), []
         with torch.no_grad():
@@ -286,15 +260,13 @@ def copy_diffusers_checkpoint(model, path, weight_dtype, *, strip_prefix=None, s
                         destination[key].copy_(value)
                         del value
         missing = sorted(set(destination) - seen)
-    if unexpected:
-        raise ValueError(f"Unexpected transformer keys in {path}: {unexpected[:3]}")
     gc.collect()
 
 
 def load_model_checkpoint(model, checkpoint):
     """Load a full local checkpoint into an existing model, one shard at a time.
 
-    Validate all keys, shapes and index entries before modifying parameters.
+    Validate required keys, shapes and index entries before modifying parameters.
     Supports standalone PyTorch/safetensors files and Diffusers directories.
     Uses model.load_state_dict to preserve model-specific loading hooks and
     returns (missing_keys, unexpected_keys), as expected by training callers.
@@ -325,7 +297,7 @@ def load_model_checkpoint(model, checkpoint):
         else:
             state = torch.load(path, map_location="cpu", weights_only=True)
             state = state.get("state_dict", state)
-            shapes = {key: tuple(value.shape) for key, value in state.items()}
+            shapes = {key: tuple(value.shape) for key, value in state.items() if isinstance(value, torch.Tensor)}
             del state
         for key, shape in shapes.items():
             if key in found_shapes:
@@ -333,7 +305,8 @@ def load_model_checkpoint(model, checkpoint):
             if weight_map is not None and weight_map.get(key) != path.name:
                 raise ValueError(f"Checkpoint index does not match shard for {key}")
             found_shapes[key] = shape
-    if found_shapes != expected_shapes or (weight_map is not None and set(weight_map) != set(found_shapes)):
+    if (any(found_shapes.get(key) != shape for key, shape in expected_shapes.items())
+            or (weight_map is not None and set(weight_map) != set(found_shapes))):
         raise ValueError(f"Incomplete or incompatible full transformer checkpoint: {checkpoint}")
     expected = set(expected_shapes)
     loaded = set()
@@ -422,10 +395,62 @@ def configure_checkpointing(owner, *, model_ids=None, allow_legacy=None, check_f
     if check_finite is not None:
         config.check_finite = bool(check_finite)
     if checksum is not None:
-        if checksum not in ("metadata", "full"):
-            raise ValueError("Checkpoint checksum must be 'metadata' or 'full'")
+        # Kept for callers using the older API; native checkpoints do not
+        # require or validate an extra checksum.
         config.checksum = checksum
     return owner
+
+
+# Optional CPU coordination keeps slow rank-local checkpoint I/O out of NCCL
+# collectives while preserving the transaction's all-rank error propagation.
+_checkpoint_control_context = contextvars.ContextVar("videox_checkpoint_control_group", default=None)
+_checkpoint_control_group_cache = None
+_checkpoint_control_default_group = None
+_checkpoint_control_timeout = None
+
+
+def checkpoint_control_group(function):
+    """Use a long-lived Gloo group for native checkpoint transaction coordination.
+
+    Enable consistently on all ranks with VIDEOX_CHECKPOINT_CONTROL_TIMEOUT_SECONDS.
+    The normal NCCL process-group timeout still applies to training and FSDP/DCP
+    operations. All ranks must enter checkpoint saves in the same order.
+    """
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        global _checkpoint_control_group_cache, _checkpoint_control_default_group, _checkpoint_control_timeout
+        if not dist.is_initialized():
+            return function(*args, **kwargs)
+        raw = os.environ.get("VIDEOX_CHECKPOINT_CONTROL_TIMEOUT_SECONDS", "")
+        # Check settings on the default group before any rank creates a new group.
+        settings = [None] * dist.get_world_size()
+        dist.all_gather_object(settings, raw)
+        if any(value != settings[0] for value in settings[1:]):
+            raise RuntimeError("Checkpoint control timeout differs between ranks")
+        if not raw or dist.get_backend() != "nccl":
+            return function(*args, **kwargs)
+        try:
+            seconds = int(raw)
+            if seconds <= 0:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("VIDEOX_CHECKPOINT_CONTROL_TIMEOUT_SECONDS must be a positive integer") from exc
+        if not dist.is_gloo_available():
+            raise RuntimeError("Gloo is required for CPU checkpoint coordination")
+        default = dist.distributed_c10d._get_default_group()
+        if _checkpoint_control_group_cache is None or _checkpoint_control_default_group is not default:
+            _checkpoint_control_group_cache = dist.new_group(
+                backend="gloo", timeout=timedelta(seconds=seconds))
+            _checkpoint_control_default_group = default
+            _checkpoint_control_timeout = seconds
+        elif _checkpoint_control_timeout != seconds:
+            raise RuntimeError("Checkpoint control timeout cannot change after the group is created")
+        token = _checkpoint_control_context.set(_checkpoint_control_group_cache)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _checkpoint_control_context.reset(token)
+    return wrapped
 
 
 def checkpoint_phase(function):
@@ -438,8 +463,9 @@ def checkpoint_phase(function):
         failure = f"{type(exc).__name__}: {exc}"
     failures = [failure]
     if dist.is_initialized():
-        failures = [None] * dist.get_world_size()
-        dist.all_gather_object(failures, failure)
+        group = _checkpoint_control_context.get()
+        failures = [None] * dist.get_world_size(group)
+        dist.all_gather_object(failures, failure, group=group)
     if any(failures):
         detail = "; ".join(f"rank {rank}: {error}" for rank, error in enumerate(failures) if error)
         raise RuntimeError("Training checkpoint failed: " + detail)
@@ -448,8 +474,9 @@ def checkpoint_phase(function):
 
 def _agree(value):
     if dist.is_initialized():
-        values = [None] * dist.get_world_size()
-        dist.all_gather_object(values, value)
+        group = _checkpoint_control_context.get()
+        values = [None] * dist.get_world_size(group)
+        dist.all_gather_object(values, value, group=group)
         if any(other != values[0] for other in values[1:]):
             raise RuntimeError("Checkpoint configuration differs between ranks")
 
@@ -458,22 +485,13 @@ def _main_value(function):
     value = checkpoint_phase(lambda: function() if not dist.is_initialized() or dist.get_rank() == 0 else None)
     if dist.is_initialized():
         values = [value]
-        dist.broadcast_object_list(values, src=0)
+        dist.broadcast_object_list(values, src=0, group=_checkpoint_control_context.get())
         value = values[0]
     return value
 
 
-def checkpoint_source_identity(path):
-    """Hash frozen checkpoint inputs once on rank zero and share their identity."""
-
-    _agree(os.fspath(path))
-    return _main_value(lambda: checkpoint_fingerprint(path))
-
-
 def _class_name(value):
     return type(value).__module__ + "." + type(value).__qualname__
-
-
 
 
 def _manifest_value(value, seen=None):
@@ -505,11 +523,6 @@ def _manifest_value(value, seen=None):
     return {"type": _class_name(value), "omitted": True}
 
 
-
-
-
-
-
 def _save_hook_counts(owners):
     # Only save hooks run during saving, and each wrapper invokes a collective.
     return {name: len(owner._save_model_state_pre_hook) for name, owner in owners.items()}
@@ -523,8 +536,6 @@ def validate_checkpoint_owner(owner):
     """Check only the public capabilities needed by native checkpointing."""
     if not callable(getattr(owner, "save_state", None)) or not callable(getattr(owner, "load_state", None)):
         raise TypeError("Checkpoint owner must provide save_state and load_state")
-
-
 
 
 def _relative(name):
@@ -550,14 +561,6 @@ def _participants(owners):
     return result
 
 
-
-
-
-
-
-
-
-
 def latest_training_checkpoint(output_dir, owners=None, *, native_names=False):
     """Select the latest named checkpoint without imposing a file format.
 
@@ -579,6 +582,133 @@ def latest_training_checkpoint(output_dir, owners=None, *, native_names=False):
     return str(max(candidates)[1]) if candidates else None
 
 
+def resolve_resume_checkpoint(value, output_dir, *, save_state):
+    """Resolve a training-state directory or a LoRA safetensors checkpoint.
+
+    Bare names are relative to ``output_dir``; paths with a directory component
+    use normal command-line path semantics. ``latest`` ignores staging paths.
+    """
+    def match_name(name):
+        suffix = ".safetensors"
+        is_safetensors = name.endswith(suffix)
+        stem = name[:-len(suffix)] if is_safetensors else name
+        return _CHECKPOINT_NAME.fullmatch(stem), is_safetensors
+
+    if value == "latest":
+        if save_state:
+            path = latest_training_checkpoint(output_dir)
+            return (int(match_name(os.path.basename(path))[0].group(1)), path) if path else (None, None)
+        candidates = []
+        if os.path.isdir(output_dir):
+            for name in os.listdir(output_dir):
+                match, is_safetensors = match_name(name)
+                path = os.path.join(output_dir, name)
+                if match and is_safetensors and os.path.isfile(path):
+                    candidates.append((int(match.group(1)), path))
+        return max(candidates, default=(None, None))
+
+    expanded = os.path.expanduser(os.fspath(value))
+    is_bare_name = not os.path.isabs(expanded) and not os.path.dirname(expanded)
+    path = os.path.normpath(expanded)
+    if is_bare_name:
+        path = os.path.join(output_dir, path)
+    match, is_safetensors = match_name(os.path.basename(path))
+    if not match:
+        raise ValueError(f"Invalid checkpoint name: {path}")
+    exists = (not is_safetensors and os.path.isdir(path)) if save_state else (os.path.isfile(path) or os.path.isdir(path))
+    if not exists:
+        raise FileNotFoundError(f"Checkpoint does not exist or has the wrong type: {path}")
+    return int(match.group(1)), path
+
+
+def save_training_generator_state(path, generator, sampler_seed):
+    """Save the independent noise generator and the seed used to shuffle data."""
+    import torch
+
+    torch.save({"noise_rng_state": generator.get_state(), "sampler_seed": int(sampler_seed)}, path)
+
+
+def load_training_generator_state(path):
+    """Read current state files and tensor-only checkpoints from older runs."""
+    import torch
+
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if isinstance(state, torch.Tensor):
+        return {"noise_rng_state": state, "sampler_seed": None}
+    if not isinstance(state, dict) or not isinstance(state.get("noise_rng_state"), torch.Tensor):
+        raise ValueError(f"Invalid training RNG state: {path}")
+    seed = state.get("sampler_seed")
+    if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
+        raise ValueError(f"Invalid sampler seed: {path}")
+    return {"noise_rng_state": state["noise_rng_state"], "sampler_seed": seed}
+
+
+def restore_checkpoint_sampler_seed(args, accelerator, *, save_state, filename="train_generator_state_{rank}.pt"):
+    """Restore an implicit seed before creating the sampler on any rank."""
+    if args.seed is not None or not args.resume_from_checkpoint or not save_state:
+        return
+
+    from accelerate.utils import broadcast_object_list
+
+    result = [None]
+    if accelerator.is_main_process:
+        try:
+            _, folder = resolve_resume_checkpoint(args.resume_from_checkpoint, args.output_dir, save_state=True)
+            if folder is None:
+                result[0] = {"seed": None, "legacy": False}
+            else:
+                path = os.path.join(folder, filename.format(rank=0))
+                seed = load_training_generator_state(path)["sampler_seed"] if os.path.isfile(path) else None
+                result[0] = {"seed": seed, "legacy": seed is None}
+        except Exception as exc:
+            result[0] = {"error": f"{type(exc).__name__}: {exc}"}
+    broadcast_object_list(result, from_process=0)
+    if "error" in result[0]:
+        raise RuntimeError(f"Could not restore the sampler seed: {result[0]['error']}")
+    args.seed = result[0]["seed"]
+    if result[0]["legacy"]:
+        accelerator.print("Warning: this checkpoint has no sampler seed; provide the original --seed to reproduce its data order.")
+    elif args.seed is not None:
+        accelerator.print(f"Restored training sampler seed {args.seed} from the checkpoint.")
+
+
+@contextmanager
+def preserve_validation_rng(device):
+    """Keep validation draws from changing the subsequent training RNG state."""
+    import random
+    import numpy as np
+    import torch
+
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    device = torch.device(device)
+    cuda_devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
+    try:
+        with torch.random.fork_rng(devices=cuda_devices):
+            yield
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+
+
+def move_adamw_moments(optimizer, *, to_cpu):
+    """Move AdamW moments without changing their dtype or scalar step.
+
+    The scalar step remains where PyTorch placed it. The parameter device is
+    used on restore because FSDP assigns each optimizer parameter to its rank.
+    """
+    import torch
+
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    if not isinstance(optimizer, torch.optim.AdamW):
+        return
+    for parameter, state in optimizer.state.items():
+        target = torch.device("cpu") if to_cpu else parameter.device
+        for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            tensor = state.get(name)
+            if isinstance(tensor, torch.Tensor) and tensor.device != target:
+                state[name] = tensor.to(device=target)
+
+
 def _coordinated_latest_training_checkpoint(output_dir, *, native_names=False):
     """Choose one checkpoint name on rank zero and rebase it on each rank."""
     def choose_name():
@@ -594,12 +724,6 @@ def _coordinated_latest_training_checkpoint(output_dir, *, native_names=False):
         checkpoint_phase(require_absent)
         return None
     return checkpoint_phase(lambda: str(Path(output_dir) / name))
-
-
-
-
-
-
 
 
 def _tensor_values(value):
@@ -697,7 +821,6 @@ def _load_native(owner, path, kwargs):
     return _native(owner, "load_state", str(path), **kwargs)
 
 
-
 def _save_native(owner, path, safe_serialization, kwargs):
     project = owner.project_configuration
     automatic = project.automatic_checkpoint_naming
@@ -707,10 +830,6 @@ def _save_native(owner, path, safe_serialization, kwargs):
             return _native(owner, "save_state", str(path), safe_serialization=safe_serialization, **kwargs)
     finally:
         project.automatic_checkpoint_naming = automatic
-
-
-
-
 
 
 def _cleanup_save_stage(stage, guard):
@@ -1083,6 +1202,7 @@ def _publish_native_stage(path, directory, published):
         _sync_checkpoint_parent(path)
 
 
+@checkpoint_control_group
 def save_native_transaction(owner, original, output_dir, *, safe_serialization=True, **kwargs):
     """Stage native Accelerate output and publish only after all save calls succeed."""
     from .. import _failed_checkpoint_owners
@@ -1257,6 +1377,7 @@ def abort_checkpoint_group(accelerator, output_dir):
         _abort_native_group(group)
 
 
+@checkpoint_control_group
 def save_native_group_component(owner, original, output_dir, *, safe_serialization=True, **kwargs):
     """Stage one native save; publish the group only when its caller finishes."""
     path = Path(output_dir).expanduser().absolute()
@@ -1538,9 +1659,8 @@ def _align_optimizer_groups(state, expected_groups, optimizer, *, allow_reorder=
         if not matches:
             raise ValueError("Optimizer checkpoint parameter groups differ from the prepared optimizer")
         group = dict(remaining.pop(matches[0]), params=list(expected))
-        required_options = set(optimizer.defaults)
-        if required_options - group.keys():
-            raise ValueError("Optimizer checkpoint options do not match this optimizer type")
+        # Let the optimizer restore defaults for optional fields absent from
+        # checkpoints saved by older PyTorch versions.
         current = optimizer.param_groups[len(aligned)]
         # Tensor learning rates may live on CUDA (notably capturable Adam).
         # DCP loads on CPU; retain the runtime device when restoring options.
@@ -1686,30 +1806,59 @@ def _restore_fsdp_optimizer_state(model, optimizer, state):
 
 def register_checkpoint_state(
     accelerator, generators, progress, *, filename="training_state_{rank}.pt", progress_keys=None,
+    read_legacy_state=None, validate_progress=None,
 ):
-    """Save private noise streams and consumed batches separately for each rank."""
+    """Save private generators and consumed batches separately for each rank.
+
+    The optional legacy reader takes a checkpoint directory and rank and returns
+    the same generators/progress mapping as the current format. The optional
+    progress validator returns the position that must agree across ranks.
+    """
+    import numpy as np
 
     template = filename
-    filename = filename.format(rank=accelerator.process_index)
+    filename = template.format(rank=accelerator.process_index)
     progress_keys = tuple(progress) if progress_keys is None else tuple(progress_keys)
     config = checkpoint_config(accelerator)
     config.private_states[template] = {
         "schema_version": 1,
-        "generators": {name: generator.device.type for name, generator in generators.items()},
+        "generators": {
+            name: f"numpy:{type(generator.bit_generator).__name__}"
+            if isinstance(generator, np.random.Generator) else generator.device.type
+            for name, generator in generators.items()
+        },
         "progress_keys": list(progress_keys),
     }
 
-    def read_state(directory, *, rank=None):
-        path = Path(directory) / template.format(rank=accelerator.process_index if rank is None else rank)
-        state = torch.load(path, map_location="cpu", weights_only=True)
+    def get_generator_state(generator):
+        if isinstance(generator, np.random.Generator):
+            # Some bit generators store NumPy arrays. Lists keep weights-only loading safe.
+            return json.loads(json.dumps(generator.bit_generator.state, default=lambda value: value.tolist()))
+        return generator.get_state()
+
+    def set_generator_state(generator, state):
+        if isinstance(generator, np.random.Generator):
+            generator.bit_generator.state = state
+        else:
+            generator.set_state(state)
+
+    def read_state(directory, *, rank=None, allow_legacy=False):
+        rank = accelerator.process_index if rank is None else rank
+        path = Path(directory) / template.format(rank=rank)
+        try:
+            state = torch.load(path, map_location="cpu", weights_only=True)
+        except FileNotFoundError:
+            if not allow_legacy or read_legacy_state is None:
+                raise
+            state = read_legacy_state(directory, rank)
         if set(state["generators"]) != set(generators) or set(progress_keys) - state["progress"].keys():
             raise ValueError("Checkpoint private RNG/progress schema differs")
         for name, generator in generators.items():
-            previous = generator.get_state()
+            previous = get_generator_state(generator)
             try:
-                generator.set_state(state["generators"][name])
+                set_generator_state(generator, state["generators"][name])
             finally:
-                generator.set_state(previous)
+                set_generator_state(generator, previous)
         return state
 
     config.validators[template] = read_state
@@ -1717,31 +1866,49 @@ def register_checkpoint_state(
     def save_state(models, weights, output_dir):
         path = Path(output_dir) / filename
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"generators": {name: g.get_state() for name, g in generators.items()},
-                    "progress": {key: progress[key] for key in progress_keys}}, path)
+        state = {
+            "generators": {name: get_generator_state(generator) for name, generator in generators.items()},
+            "progress": {key: progress[key] for key in progress_keys},
+        }
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temporary.open("xb") as stream:
+                torch.save(state, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def load_state(models, input_dir):
-        state, error = None, None
+        state, error, position = None, None, None
         try:
-            state = read_state(input_dir)
+            state = read_state(input_dir, allow_legacy=True)
+            if validate_progress is not None:
+                position = validate_progress(state["progress"])
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
-        errors = [error]
+        results = [(error, position)]
         if dist.is_initialized():
-            errors = [None] * dist.get_world_size()
-            dist.all_gather_object(errors, error)
-        if any(errors):
+            group = _checkpoint_control_context.get()
+            results = [None] * dist.get_world_size(group)
+            dist.all_gather_object(results, (error, position), group=group)
+        errors = [f"rank {rank}: {failure}" for rank, (failure, _) in enumerate(results) if failure]
+        if not errors and any(value != results[0][1] for _, value in results[1:]):
+            errors.append("Saved progress disagrees across ranks.")
+        if errors:
+            progress["restored"] = False
+
             def warn_private_fallback():
                 if accelerator.is_main_process:
                     from .. import _checkpoint_warning
-                    _checkpoint_warning("Checkpoint private RNG/data progress is missing or incompatible; "
-                                        "resuming with the current initialization and training progress fallback. "
-                                        "Continuation will not be exact. " +
-                                        "; ".join(f"rank {i}: {value}" for i, value in enumerate(errors) if value))
+                    _checkpoint_warning("Checkpoint private RNG/data progress is missing or incompatible. "
+                                        "Continuing with initialized RNGs and fallback training progress. "
+                                        "Continuation will not be exact. " + " ".join(errors))
             checkpoint_phase(warn_private_fallback)
             return
         for name, generator in generators.items():
-            generator.set_state(state["generators"][name])
+            set_generator_state(generator, state["generators"][name])
         progress.update(state["progress"], restored=True)
 
     save_handle = accelerator.register_save_state_pre_hook(save_state)
@@ -1878,8 +2045,6 @@ class AcceleratorCheckpoint:
     @staticmethod
     def phase(function): return checkpoint_phase(function)
     @staticmethod
-    def fingerprint(path): return checkpoint_source_identity(path)
-    @staticmethod
     def load_model(*args, **kwargs): return load_model_checkpoint(*args, **kwargs)
     @staticmethod
     def copy_model(*args, **kwargs): return copy_diffusers_checkpoint(*args, **kwargs)
@@ -1967,7 +2132,6 @@ def initialize_training_seed(args, accelerator):
 
 
 # Optimizer and learning-rate configuration.
-
 def parse_trainable_module_learning_rates(args, parser=None, *, preserve_unspecified_modules=False):
     """Validate the optional low learning rate and normalize module lists."""
     for name in ("low_learning_rate", "low_learning_rate_critic"):
@@ -2062,7 +2226,9 @@ def build_trainable_optimizer_groups(named_parameters, args, accelerator, *, bas
             groups[0]["params"].append(param)
         elif any(pattern in qualified_name for pattern in low_patterns):
             groups[1]["params"].append(param)
-    return apply_trainable_module_learning_rates(groups, candidates, args, accelerator, base=base)
+    groups = apply_trainable_module_learning_rates(groups, candidates, args, accelerator, base=base)
+    # DeepSpeed drops empty param groups, desyncing the LR scheduler base_lrs; torch>=2.13 zips strictly.
+    return [group for group in groups if group["params"]]
 
 
 def create_optimizer(parameters, args, *, learning_rate=None):
@@ -2359,11 +2525,10 @@ def _zero3_recompute_state(coordinator):
 
 
 def configure_zero3_recompute(accelerator):
-    """Install the frozen-parameter fix on validated ZeRO-3 runtimes.
+    """Install the frozen-parameter fix when the ZeRO-3 runtime supports it.
 
-    The upstream fix is present from DeepSpeed 0.19.3. Older supported versions
-    use the same parameter ownership and cleanup approach. Unsupported runtimes
-    retain their native behavior and the existing model-specific fallback.
+    A runtime with the upstream fix needs no patch. For other runtimes, check
+    the methods and call signatures used by the backport before installing it.
     """
     if getattr(accelerator.distributed_type, "name", "") != "DEEPSPEED":
         return False
@@ -2379,8 +2544,7 @@ def configure_zero3_recompute(accelerator):
         from deepspeed.runtime.zero.stage3 import DeepSpeedZeroOptimizer_Stage3
         from deepspeed.utils import z3_leaf_module
         from deepspeed.accelerator import get_accelerator
-        from packaging.version import Version
-        version = Version(deepspeed.__version__.split("+")[0])
+        from inspect import signature
     except (ImportError, AttributeError, ValueError):
         return False
 
@@ -2392,8 +2556,6 @@ def configure_zero3_recompute(accelerator):
         # that backported it without changing the DeepSpeed version.
         if callable(getattr(coordinator_type, "release_backward_leftovers", None)):
             return True
-        if not (Version("0.15.4") <= version < Version("0.19.3")):
-            return False
         required = ((coordinator_type, "fetch_sub_module"),
                     (coordinator_type, "_PartitionedParameterCoordinator__release_param"),
                     (offload_type, "post_sub_module_backward_function"),
@@ -2401,6 +2563,23 @@ def configure_zero3_recompute(accelerator):
         if not callable(getattr(torch._C, "_current_graph_task_id", None)) or not all(
                 callable(getattr(owner, name, None)) for owner, name in required):
             return False
+        def accepts(function, *args, **kwargs):
+            try:
+                signature(function).bind(*args, **kwargs)
+            except (TypeError, ValueError):
+                return False
+            return True
+
+        release_param = getattr(coordinator_type, "_PartitionedParameterCoordinator__release_param")
+        calls = ((coordinator_type.fetch_sub_module, (None, None, True), {}),
+                 (release_param, (None, None), {}),
+                 (offload_type.post_sub_module_backward_function, (None, None), {}),
+                 (offload_type.get_param_coordinator, (None,), {}),
+                 (iter_params, (None,), {"recurse": False}),
+                 (z3_leaf_module, (None,), {}))
+        if not all(accepts(function, *args, **kwargs) for function, args, kwargs in calls):
+            return False
+        supports_fast_release = accepts(release_param, None, None, False)
         cleanup_name = "backward_epilogue" if "backward_epilogue" in optimizer_type.__dict__ else "backward"
         original_cleanup = getattr(optimizer_type, cleanup_name, None)
         if not callable(original_cleanup):
@@ -2464,7 +2643,7 @@ def configure_zero3_recompute(accelerator):
             params = state.parameters.pop(module_id, set())
             if include_module:
                 params.update(iter_params(module, recurse=z3_leaf_module(module)))
-            fast_leaf = (not include_module and z3_leaf_module(module)
+            fast_leaf = (supports_fast_release and not include_module and z3_leaf_module(module)
                          and getattr(coordinator, "fast_sharding_for_leaf_module", False))
             empty = (torch.empty(1, device=get_accelerator().current_device_name())
                      if fast_leaf else None)
@@ -2985,7 +3164,6 @@ def promote_fsdp1_flat_parameters(accelerator, result):
         handle._orig_param_dtype = torch.float32
 
 
-
 def configure_fsdp1_optimizer_identity(accelerator, args):
     # Optimizers in repository trainers are built before FSDP wrapping. Flat
     # parameters cannot preserve their references or per-parameter groups.
@@ -3047,6 +3225,7 @@ def configure_declared_fsdp_precision(accelerator, args):
     from .fsdp_utils import configure_fsdp_precision
     configure_fsdp_precision(model, accelerator, keep_in_fp32_modules=pinned)
 
+
 def save_trainable_lora_state(accelerator, models, weights, output_dir):
     """Save exact trainable state if a custom hook removed the native model."""
     if not accelerator.is_main_process or weights:
@@ -3096,6 +3275,7 @@ def save_trainable_lora_state(accelerator, models, weights, output_dir):
                 metadata={"format": "pt"},
             )
 
+
 def legacy_trainable_lora_state(model, path):
     # Older custom hooks only exported inference-format LoRA weights. Recover
     # them when all trainable parameters can be matched without ambiguity.
@@ -3136,6 +3316,7 @@ def legacy_trainable_lora_state(model, path):
             used.add(keys[0])
     return result
 
+
 def load_trainable_lora_state(accelerator, models, input_dir):
     """Restore compact training state when no native model state was saved."""
     from safetensors.torch import load_file
@@ -3174,6 +3355,7 @@ def load_trainable_lora_state(accelerator, models, input_dir):
             raise RuntimeError(f"Unexpected trainable model keys: {result.unexpected_keys}")
         models.pop(index)
 
+
 def defer_checkpoint_removal(accelerator, path):
     # All ranks may discover the same old checkpoint. Only the main rank owns
     # its deletion; it is not removed until a later save succeeds everywhere.
@@ -3188,6 +3370,7 @@ def defer_checkpoint_removal(accelerator, path):
         return
     pending = accelerator.__dict__.setdefault("videox_checkpoint_removals", {})
     pending[str(path)] = (info.st_dev, info.st_ino)
+
 
 def finish_checkpoint_removals(accelerator, saved_path=None):
     import logging
