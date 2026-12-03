@@ -804,3 +804,404 @@ def prepare_lingbot_dit_cond_dict_from_c2ws(
 
     dit_cond_dict = {"c2ws_plucker_emb": (c2ws_plucker_emb,)}
     return dit_cond_dict, frame_num
+
+
+def random_degradation(img, n_operations=None, resize_back=True):
+    """
+    Random combination of degradations
+    n_operations: number of operations to apply, None for random 3-5
+    resize_back: whether to resize result back to original size
+    """
+    # Save original dimensions
+    original_h, original_w = img.shape[:2]
+    
+    # Basic degradation operations
+    def downsample(img, scale=4):
+        h, w = img.shape[:2]
+        return cv2.resize(img, (w//scale, h//scale), interpolation=cv2.INTER_CUBIC)
+    
+    def gaussian_blur(img, kernel_size=5):
+        if kernel_size % 2 == 0:
+            kernel_size += 1
+        return cv2.GaussianBlur(img, (kernel_size, kernel_size), 0)
+    
+    def add_gaussian_noise(img, sigma=25):
+        img = img.astype(np.float32)
+        noise = np.random.randn(*img.shape) * sigma
+        noisy = np.clip(img + noise, 0, 255)
+        return noisy.astype(np.uint8)
+    
+    def jpeg_compress(img, quality=30):
+        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+        _, encimg = cv2.imencode('.jpg', img, encode_param)
+        return cv2.imdecode(encimg, 1)
+    
+    def motion_blur(img, size=15, angle=45):
+        kernel = np.zeros((size, size))
+        center = size // 2
+        kernel[center, :] = 1.0
+        M = cv2.getRotationMatrix2D((center, center), angle, 1.0)
+        kernel = cv2.warpAffine(kernel, M, (size, size))
+        kernel = kernel / kernel.sum()
+        return cv2.filter2D(img, -1, kernel)
+    
+    def add_poisson_noise(img):
+        img = img.astype(np.float32)
+        vals = len(np.unique(img))
+        vals = 2 ** np.ceil(np.log2(vals))
+        noisy = np.random.poisson(img * vals / 255.0) * 255.0 / vals
+        return np.clip(noisy, 0, 255).astype(np.uint8)
+    
+    def reduce_color_depth(img, n_colors=16):
+        img = img.astype(np.float32)
+        levels = n_colors
+        img_quantized = np.round(img / 255.0 * (levels - 1)) * (255.0 / (levels - 1))
+        return np.clip(img_quantized, 0, 255).astype(np.uint8)
+    
+    def color_quantization(img, n_colors=16, method='kmeans'):
+        if method == 'kmeans':
+            h, w, c = img.shape
+            img_flat = img.reshape(-1, c).astype(np.float32)
+            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 0.2)
+            _, labels, centers = cv2.kmeans(
+                img_flat, n_colors, None, criteria, 10, cv2.KMEANS_RANDOM_CENTERS
+            )
+            centers = np.uint8(centers)
+            quantized = centers[labels.flatten()]
+            return quantized.reshape(img.shape)
+        elif method == 'median_cut':
+            pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            quantized_pil = pil_img.quantize(colors=n_colors, method=2)
+            quantized = np.array(quantized_pil.convert('RGB'))
+            return cv2.cvtColor(quantized, cv2.COLOR_RGB2BGR)
+        return img
+    
+    def color_dithering(img, n_colors=16, method='floyd_steinberg'):
+        if method == 'floyd_steinberg':
+            img_dithered = img.astype(np.float32).copy()
+            h, w, c = img_dithered.shape
+            palette_step = 255.0 / (n_colors - 1)
+            for y in range(h):
+                for x in range(w):
+                    for channel in range(c):
+                        old_pixel = img_dithered[y, x, channel]
+                        new_pixel = np.round(old_pixel / palette_step) * palette_step
+                        img_dithered[y, x, channel] = new_pixel
+                        error = old_pixel - new_pixel
+                        if x + 1 < w:
+                            img_dithered[y, x + 1, channel] += error * 7/16
+                        if y + 1 < h:
+                            if x > 0:
+                                img_dithered[y + 1, x - 1, channel] += error * 3/16
+                            img_dithered[y + 1, x, channel] += error * 5/16
+                            if x + 1 < w:
+                                img_dithered[y + 1, x + 1, channel] += error * 1/16
+            return np.clip(img_dithered, 0, 255).astype(np.uint8)
+        elif method == 'ordered':
+            bayer_matrix = np.array([
+                [0, 8, 2, 10],
+                [12, 4, 14, 6],
+                [3, 11, 1, 9],
+                [15, 7, 13, 5]
+            ]) / 16.0
+            h, w, c = img.shape
+            img_dithered = img.astype(np.float32).copy()
+            for y in range(h):
+                for x in range(w):
+                    threshold = bayer_matrix[y % 4, x % 4]
+                    for channel in range(c):
+                        palette_step = 255.0 / (n_colors - 1)
+                        value = img_dithered[y, x, channel] / 255.0
+                        value += threshold * (1.0 / n_colors) - (0.5 / n_colors)
+                        img_dithered[y, x, channel] = np.round(value * (n_colors - 1)) * palette_step
+            return np.clip(img_dithered, 0, 255).astype(np.uint8)
+        elif method == 'random':
+            img_dithered = img.astype(np.float32).copy()
+            palette_step = 255.0 / (n_colors - 1)
+            noise = np.random.uniform(-palette_step/2, palette_step/2, img.shape)
+            img_dithered = np.round((img_dithered + noise) / palette_step) * palette_step
+            return np.clip(img_dithered, 0, 255).astype(np.uint8)
+        return img
+    
+    def color_shift(img, shift_r=0, shift_g=0, shift_b=0):
+        img = img.astype(np.float32)
+        img[:, :, 0] = np.clip(img[:, :, 0] + shift_b, 0, 255)
+        img[:, :, 1] = np.clip(img[:, :, 1] + shift_g, 0, 255)
+        img[:, :, 2] = np.clip(img[:, :, 2] + shift_r, 0, 255)
+        return img.astype(np.uint8)
+    
+    def reduce_saturation(img, factor=0.5):
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv[:, :, 1] = hsv[:, :, 1] * factor
+        hsv = np.clip(hsv, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+    
+    def reduce_contrast(img, factor=0.5):
+        img = img.astype(np.float32)
+        mean = img.mean()
+        img_low_contrast = mean + (img - mean) * factor
+        return np.clip(img_low_contrast, 0, 255).astype(np.uint8)
+    
+    def compression_artifacts(img, block_size=8, quality=20):
+        img = jpeg_compress(img, quality)
+        h, w = img.shape[:2]
+        img_float = img.astype(np.float32)
+        for i in range(0, h, block_size):
+            if i > 0 and i < h:
+                img_float[i, :] = img_float[i, :] * 0.7 + img_float[i-1, :] * 0.3
+        for j in range(0, w, block_size):
+            if j > 0 and j < w:
+                img_float[:, j] = img_float[:, j] * 0.7 + img_float[:, j-1] * 0.3
+        return np.clip(img_float, 0, 255).astype(np.uint8)
+    
+    def pixel_dropout(img, dropout_ratio=0.05):
+        img = img.copy()
+        h, w, c = img.shape
+        mask = np.random.random((h, w)) > dropout_ratio
+        mask = np.stack([mask] * c, axis=2)
+        img_blurred = cv2.GaussianBlur(img, (5, 5), 0)
+        img = np.where(mask, img, img_blurred)
+        return img.astype(np.uint8)
+    
+    def scanline_effect(img, line_width=2, intensity=0.5):
+        img = img.astype(np.float32)
+        h, w = img.shape[:2]
+        scanline_mask = np.ones((h, w), dtype=np.float32)
+        for i in range(0, h, line_width * 2):
+            scanline_mask[i:i+line_width, :] = 1.0 - intensity
+        for c in range(img.shape[2]):
+            img[:, :, c] = img[:, :, c] * scanline_mask
+        return np.clip(img, 0, 255).astype(np.uint8)
+    
+    def interlace_artifacts(img, field='even'):
+        img = img.copy()
+        h, w = img.shape[:2]
+        if field == 'even':
+            for i in range(1, h, 2):
+                if i < h - 1:
+                    img[i, :] = (img[i-1, :].astype(np.float32) + img[i+1, :].astype(np.float32)) / 2
+                else:
+                    img[i, :] = img[i-1, :]
+        else:
+            for i in range(0, h, 2):
+                if i > 0 and i < h - 1:
+                    img[i, :] = (img[i-1, :].astype(np.float32) + img[i+1, :].astype(np.float32)) / 2
+                elif i == 0 and h > 1:
+                    img[i, :] = img[i+1, :]
+        img_blurred = cv2.GaussianBlur(img, (1, 3), 0)
+        img = cv2.addWeighted(img, 0.7, img_blurred, 0.3, 0)
+        return img.astype(np.uint8)
+    
+    operations = [
+        lambda x: gaussian_blur(x, kernel_size=random.choice([3, 5, 7, 9, 11, 13])),
+        lambda x: add_gaussian_noise(x, sigma=random.randint(5, 30)),
+        lambda x: jpeg_compress(x, quality=random.randint(20, 60)),
+        lambda x: motion_blur(x, size=random.randint(5, 15), angle=random.randint(0, 360)),
+        lambda x: reduce_color_depth(x, n_colors=random.choice([16, 32, 64, 128])),
+        lambda x: color_quantization(x, n_colors=random.choice([8, 16, 32]), method='median_cut'),
+        lambda x: color_dithering(x, n_colors=random.choice([8, 16, 32]), method='random'),
+        lambda x: color_shift(x, shift_r=random.randint(-30, 30), shift_g=random.randint(-30, 30), shift_b=random.randint(-30, 30)),
+        lambda x: reduce_saturation(x, factor=random.uniform(0.3, 0.8)),
+        lambda x: reduce_contrast(x, factor=random.uniform(0.4, 0.8)),
+        lambda x: compression_artifacts(x, block_size=random.choice([4, 8, 16]), quality=random.randint(15, 40)),
+        lambda x: pixel_dropout(x, dropout_ratio=random.uniform(0.01, 0.1)),
+        lambda x: scanline_effect(x, line_width=random.randint(1, 3), intensity=random.uniform(0.2, 0.6)),
+        lambda x: interlace_artifacts(x, field=random.choice(['even', 'odd'])),
+        lambda x: add_poisson_noise(x),
+    ]
+    
+    # Randomly select number of operations
+    if n_operations is None:
+        n_operations = random.randint(3, 5)
+    
+    # Randomly select operations (without repetition)
+    selected_ops = [lambda x: downsample(x, scale=random.randint(4, 32))] + random.sample(operations, min(n_operations, len(operations)))
+    
+    result = img.copy()
+    for op in selected_ops:
+        try:
+            result = op(result)
+        except Exception as e:
+            print(f"Operation failed: {e}")
+            continue
+    
+    # Resize back to original size
+    if resize_back:
+        current_h, current_w = result.shape[:2]
+        if current_h != original_h or current_w != original_w:
+            result = cv2.resize(result, (original_w, original_h), 
+                            interpolation=cv2.INTER_CUBIC)
+    
+    return result
+
+
+def random_degradation_video(frames, n_operations=None):
+    """Apply the SAME configured degradation to every frame in a video clip.
+
+    Operation selection and parameter sampling happen **once**; the configured
+    pipeline is then applied to each frame.  Per-frame stochastic effects
+    (e.g. noise realisation, dropout mask) still vary naturally because the
+    underlying random generators are called per-frame with fixed *parameters*.
+
+    Args:
+        frames: iterable of ``np.ndarray`` with shape ``[H, W, 3]``, dtype uint8.
+        n_operations: number of degradation operations. ``None`` → random 3-5.
+
+    Returns:
+        ``np.ndarray`` of shape ``[F, H, W, 3]``, dtype uint8.
+    """
+    original_h, original_w = frames[0].shape[:2]
+
+    # --- helper primitives (same as random_degradation) ---
+    def downsample(img, scale=4):
+        h, w = img.shape[:2]
+        return cv2.resize(img, (w // scale, h // scale), interpolation=cv2.INTER_CUBIC)
+
+    def gaussian_blur(img, kernel_size=5):
+        if kernel_size % 2 == 0:
+            kernel_size += 1
+        return cv2.GaussianBlur(img, (kernel_size, kernel_size), 0)
+
+    def add_gaussian_noise(img, sigma=25):
+        img = img.astype(np.float32)
+        noise = np.random.randn(*img.shape) * sigma
+        return np.clip(img + noise, 0, 255).astype(np.uint8)
+
+    def jpeg_compress(img, quality=30):
+        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+        _, encimg = cv2.imencode('.jpg', img, encode_param)
+        return cv2.imdecode(encimg, 1)
+
+    def motion_blur(img, size=15, angle=45):
+        kernel = np.zeros((size, size))
+        center = size // 2
+        kernel[center, :] = 1.0
+        M = cv2.getRotationMatrix2D((center, center), angle, 1.0)
+        kernel = cv2.warpAffine(kernel, M, (size, size))
+        kernel = kernel / kernel.sum()
+        return cv2.filter2D(img, -1, kernel)
+
+    def add_poisson_noise(img):
+        img = img.astype(np.float32)
+        vals = 2 ** np.ceil(np.log2(len(np.unique(img))))
+        noisy = np.random.poisson(img * vals / 255.0) * 255.0 / vals
+        return np.clip(noisy, 0, 255).astype(np.uint8)
+
+    def reduce_color_depth(img, n_colors=16):
+        img = img.astype(np.float32)
+        img_quantized = np.round(img / 255.0 * (n_colors - 1)) * (255.0 / (n_colors - 1))
+        return np.clip(img_quantized, 0, 255).astype(np.uint8)
+
+    def color_quantization(img, n_colors=16):
+        pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        quantized = np.array(pil_img.quantize(colors=n_colors, method=2).convert('RGB'))
+        return cv2.cvtColor(quantized, cv2.COLOR_RGB2BGR)
+
+    def color_dithering(img, n_colors=32):
+        palette_step = 255.0 / (n_colors - 1)
+        noise = np.random.uniform(-palette_step / 2, palette_step / 2, img.shape)
+        img_d = np.round((img.astype(np.float32) + noise) / palette_step) * palette_step
+        return np.clip(img_d, 0, 255).astype(np.uint8)
+
+    def color_shift(img, sr=0, sg=0, sb=0):
+        img = img.astype(np.float32)
+        img[:, :, 0] = np.clip(img[:, :, 0] + sb, 0, 255)
+        img[:, :, 1] = np.clip(img[:, :, 1] + sg, 0, 255)
+        img[:, :, 2] = np.clip(img[:, :, 2] + sr, 0, 255)
+        return img.astype(np.uint8)
+
+    def reduce_saturation(img, factor=0.5):
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv[:, :, 1] *= factor
+        return cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+    def reduce_contrast(img, factor=0.5):
+        img = img.astype(np.float32)
+        mean = img.mean()
+        return np.clip(mean + (img - mean) * factor, 0, 255).astype(np.uint8)
+
+    def compression_artifacts(img, block_size=8, quality=20):
+        img = jpeg_compress(img, quality)
+        h, w = img.shape[:2]
+        img_f = img.astype(np.float32)
+        for i in range(0, h, block_size):
+            if 0 < i < h:
+                img_f[i, :] = img_f[i, :] * 0.7 + img_f[i - 1, :] * 0.3
+        for j in range(0, w, block_size):
+            if 0 < j < w:
+                img_f[:, j] = img_f[:, j] * 0.7 + img_f[:, j - 1] * 0.3
+        return np.clip(img_f, 0, 255).astype(np.uint8)
+
+    def pixel_dropout(img, dropout_ratio=0.05):
+        mask = np.random.random(img.shape[:2]) > dropout_ratio
+        mask = np.stack([mask] * img.shape[2], axis=2)
+        blurred = cv2.GaussianBlur(img, (5, 5), 0)
+        return np.where(mask, img, blurred).astype(np.uint8)
+
+    def scanline_effect(img, line_width=2, intensity=0.5):
+        img_f = img.astype(np.float32)
+        h = img.shape[0]
+        mask = np.ones((h, 1, 1), dtype=np.float32)
+        for i in range(0, h, line_width * 2):
+            mask[i:i + line_width, :, :] = 1.0 - intensity
+        return np.clip(img_f * mask, 0, 255).astype(np.uint8)
+
+    def interlace_artifacts(img, field='even'):
+        img = img.copy()
+        h = img.shape[0]
+        indices = range(1, h, 2) if field == 'even' else range(0, h, 2)
+        for i in indices:
+            if 0 < i < h - 1:
+                img[i, :] = ((img[i - 1, :].astype(np.float32) + img[i + 1, :].astype(np.float32)) / 2).astype(np.uint8)
+        blurred = cv2.GaussianBlur(img, (1, 3), 0)
+        return cv2.addWeighted(img, 0.7, blurred, 0.3, 0).astype(np.uint8)
+
+    # ---- Sample parameters ONCE ----
+    if n_operations is None:
+        n_operations = random.randint(3, 5)
+
+    downsample_scale = random.randint(2, 4)
+
+    # Each entry is a fully-configured callable (params already frozen).
+    # Parameters are tuned mild so the upsampler mainly learns
+    # super-resolution + light restoration rather than heavy inpainting.
+    pool = [
+        lambda x, ks=random.choice([3, 5, 7]): gaussian_blur(x, kernel_size=ks),
+        lambda x, s=random.randint(3, 12): add_gaussian_noise(x, sigma=s),
+        lambda x, q=random.randint(50, 80): jpeg_compress(x, quality=q),
+        lambda x, sz=random.choice([5, 7, 9]), a=random.randint(0, 360): motion_blur(x, size=sz, angle=a),
+        lambda x, nc=random.choice([64, 128, 256]): reduce_color_depth(x, n_colors=nc),
+        lambda x, nc=random.choice([32, 64, 128]): color_quantization(x, n_colors=nc),
+        lambda x, nc=random.choice([32, 64, 128]): color_dithering(x, n_colors=nc),
+        lambda x, sr=random.randint(-10, 10), sg=random.randint(-10, 10), sb=random.randint(-10, 10): color_shift(x, sr=sr, sg=sg, sb=sb),
+        lambda x, f=random.uniform(0.6, 0.9): reduce_saturation(x, factor=f),
+        lambda x, f=random.uniform(0.6, 0.9): reduce_contrast(x, factor=f),
+        lambda x, bs=random.choice([4, 8]), q=random.randint(40, 70): compression_artifacts(x, block_size=bs, quality=q),
+        lambda x, dr=random.uniform(0.01, 0.03): pixel_dropout(x, dropout_ratio=dr),
+        lambda x, lw=1, it=random.uniform(0.1, 0.3): scanline_effect(x, line_width=lw, intensity=it),
+        lambda x, fd=random.choice(['even', 'odd']): interlace_artifacts(x, field=fd),
+        lambda x: add_poisson_noise(x),
+    ]
+
+    selected_ops = (
+        [lambda x, sc=downsample_scale: downsample(x, scale=sc)]
+        + random.sample(pool, min(n_operations, len(pool)))
+    )
+
+    # ---- Apply the SAME pipeline to every frame ----
+    degraded = []
+    for frame in frames:
+        result = frame.copy()
+        for op in selected_ops:
+            try:
+                result = op(result)
+            except Exception as e:
+                print(f"Operation failed: {e}")
+                continue
+        # Resize back to original spatial size
+        rh, rw = result.shape[:2]
+        if rh != original_h or rw != original_w:
+            result = cv2.resize(result, (original_w, original_h), interpolation=cv2.INTER_CUBIC)
+        degraded.append(result)
+
+    return np.stack(degraded)

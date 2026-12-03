@@ -75,7 +75,8 @@ TAOMATE_H3_REQUEST_VIDEO_LATENTS = 37
 TAOMATE_H3_REQUEST_AUDIO_LATENTS = 207
 TAOMATE_H3_AUDIO_TRANSPORT_PREFIX_LATENTS = 9
 TAOMATE_H3_AUDIO_KV_RESET_WINDOW_REQUESTS = 12
-TAOMATE_H3_SUPPORTED_SHORT_EDGES = (480, 768, 1088)
+# 320 is a reduced proportional smoke canvas (576x320 = 864x480 * 2/3); the temporal contract is unchanged.
+TAOMATE_H3_SUPPORTED_SHORT_EDGES = (320, 480, 768, 1088)
 TAOMATE_H3_VIDEO_SIGMA_SHIFT = 12.0
 TAOMATE_H3_AUDIO_SIGMA_SHIFT = 3.0
 TAOMATE_H3_SIGMA_GRID_STEPS = 50
@@ -607,6 +608,24 @@ def taomate_h3_join_phase_audio(rows: Sequence[torch.Tensor], phases: Sequence[T
         by_channel[0].append(current[0])
         by_channel[1].append(current[1])
     return torch.cat((torch.cat(by_channel[0], dim=0), torch.cat(by_channel[1], dim=0)), dim=0)
+
+
+def taomate_h3_join_audio_segments(
+    segments: Sequence[torch.Tensor], *, prefix_latents: Optional[Sequence[int]] = None
+) -> torch.Tensor:
+    """Join packed stereo segments along time, trimming each channel's repeated prefix."""
+    if prefix_latents is None:
+        prefix_latents = [0] * len(segments)
+    if not segments or len(segments) != len(prefix_latents):
+        raise ValueError("Supply at least one audio segment and one prefix length per segment.")
+
+    channels_by_segment = []
+    for segment, prefix in zip(segments, prefix_latents):
+        channels = segment.reshape(2, -1, segment.shape[-1])
+        if not 0 <= prefix <= channels.shape[1]:
+            raise ValueError(f"Audio prefix of {prefix} latents exceeds the segment length.")
+        channels_by_segment.append(channels[:, prefix:])
+    return torch.cat(channels_by_segment, dim=1).flatten(0, 1)
 
 
 def taomate_h3_parse_resolution(value: str) -> Tuple[int, int, str]:
@@ -1146,13 +1165,7 @@ class MiniMaxH3StreamingPipeline(MiniMaxH3Pipeline):
             ],
             dim=0,
         )
-        audio_rows = torch.cat(
-            [
-                segment if index == 0 else segment[2 * audio_prefix_latents[index] :]
-                for index, segment in enumerate(audio_segments)
-            ],
-            dim=0,
-        )
+        audio_rows = taomate_h3_join_audio_segments(audio_segments, prefix_latents=audio_prefix_latents)
         total_video_latents = int(video_rows.shape[0]) // frame_rows
         total_audio_latents = int(audio_rows.shape[0]) // 2
         # The official runtime ships the video VAE with tile-parallel decoding enabled; a full-timeline decode

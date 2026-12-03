@@ -456,6 +456,7 @@ def load_lora_safetensors(path):
                 state.setdefault(name, torch.tensor(float(alpha), dtype=torch.float32))
     return state
 
+
 # ---------------------------------------------------------------------------
 # Official TaoMate-H3 adapter support
 # ---------------------------------------------------------------------------
@@ -856,9 +857,13 @@ def merge_lora(pipeline, lora_path, multiplier, device='cpu', dtype=torch.float3
         origin_dtype = curr_layer.weight.data.dtype
         origin_device = curr_layer.weight.data.device
 
-        curr_layer = curr_layer.to(device, dtype)
-        weight_up = elems['lora_up.weight'].to(device, dtype)
-        weight_down = elems['lora_down.weight'].to(device, dtype)
+        # A model can deliberately keep individual projections in FP32 even
+        # when its normal compute dtype is BF16. Never round the base weights
+        # or bias to BF16 merely to merge an adapter into such a projection.
+        merge_dtype = torch.float32 if origin_dtype == torch.float32 else dtype
+        curr_layer = curr_layer.to(device, merge_dtype)
+        weight_up = elems['lora_up.weight'].to(device, merge_dtype)
+        weight_down = elems['lora_down.weight'].to(device, merge_dtype)
         
         if 'alpha' in elems.keys():
             alpha = elems['alpha'].item() / weight_up.shape[1]
@@ -1046,9 +1051,10 @@ def unmerge_lora(pipeline, lora_path, multiplier=1, device="cpu", dtype=torch.fl
         origin_dtype = curr_layer.weight.data.dtype
         origin_device = curr_layer.weight.data.device
 
-        curr_layer = curr_layer.to(device, dtype)
-        weight_up = elems['lora_up.weight'].to(device, dtype)
-        weight_down = elems['lora_down.weight'].to(device, dtype)
+        merge_dtype = torch.float32 if origin_dtype == torch.float32 else dtype
+        curr_layer = curr_layer.to(device, merge_dtype)
+        weight_up = elems['lora_up.weight'].to(device, merge_dtype)
+        weight_down = elems['lora_down.weight'].to(device, merge_dtype)
         
         if 'alpha' in elems.keys():
             alpha = elems['alpha'].item() / weight_up.shape[1]

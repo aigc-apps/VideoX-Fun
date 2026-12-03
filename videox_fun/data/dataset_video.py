@@ -697,9 +697,9 @@ class VideoSpeechDataset(Dataset):
 
     def __getitem__(self, idx):
         """Get a sample with retry on failure."""
-        data_info = self.dataset[idx % len(self.dataset)]
         while True:
             sample = {}
+            data_info = self.dataset[idx % len(self.dataset)]
             try:
                 pixel_values, motion_pixel_values, text, audio, sample_rate, fps = self.get_batch(idx)
                 sample["pixel_values"] = pixel_values
