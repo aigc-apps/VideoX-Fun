@@ -457,27 +457,6 @@ def load_lora_safetensors(path):
     return state
 
 
-def validate_image_lora_head(path, output_head_type, single_head_sha256=None):
-    """Reject an explicitly marked adapter trained with a different output head.
-
-    Older adapters have no marker and remain loadable; return False so the caller
-    can explain that their original head configuration is not known.
-    """
-    from safetensors import safe_open
-
-    with safe_open(str(path), framework="pt", device="cpu") as f:
-        metadata = f.metadata() or {}
-    declared = metadata.get("minimax_h3_image_output_head")
-    if declared is None:
-        return False
-    if declared != output_head_type:
-        raise ValueError(f"LoRA was trained with output head {declared!r}, but the model uses {output_head_type!r}")
-    expected = metadata.get("minimax_h3_image_single_head_sha256")
-    if declared == "single" and (not expected or expected != single_head_sha256):
-        raise ValueError("LoRA single output head fingerprint does not match the selected head")
-    return True
-
-
 # ---------------------------------------------------------------------------
 # Official TaoMate-H3 adapter support
 # ---------------------------------------------------------------------------
@@ -878,9 +857,13 @@ def merge_lora(pipeline, lora_path, multiplier, device='cpu', dtype=torch.float3
         origin_dtype = curr_layer.weight.data.dtype
         origin_device = curr_layer.weight.data.device
 
-        curr_layer = curr_layer.to(device, dtype)
-        weight_up = elems['lora_up.weight'].to(device, dtype)
-        weight_down = elems['lora_down.weight'].to(device, dtype)
+        # A model can deliberately keep individual projections in FP32 even
+        # when its normal compute dtype is BF16. Never round the base weights
+        # or bias to BF16 merely to merge an adapter into such a projection.
+        merge_dtype = torch.float32 if origin_dtype == torch.float32 else dtype
+        curr_layer = curr_layer.to(device, merge_dtype)
+        weight_up = elems['lora_up.weight'].to(device, merge_dtype)
+        weight_down = elems['lora_down.weight'].to(device, merge_dtype)
         
         if 'alpha' in elems.keys():
             alpha = elems['alpha'].item() / weight_up.shape[1]
@@ -1068,9 +1051,10 @@ def unmerge_lora(pipeline, lora_path, multiplier=1, device="cpu", dtype=torch.fl
         origin_dtype = curr_layer.weight.data.dtype
         origin_device = curr_layer.weight.data.device
 
-        curr_layer = curr_layer.to(device, dtype)
-        weight_up = elems['lora_up.weight'].to(device, dtype)
-        weight_down = elems['lora_down.weight'].to(device, dtype)
+        merge_dtype = torch.float32 if origin_dtype == torch.float32 else dtype
+        curr_layer = curr_layer.to(device, merge_dtype)
+        weight_up = elems['lora_up.weight'].to(device, merge_dtype)
+        weight_down = elems['lora_down.weight'].to(device, merge_dtype)
         
         if 'alpha' in elems.keys():
             alpha = elems['alpha'].item() / weight_up.shape[1]

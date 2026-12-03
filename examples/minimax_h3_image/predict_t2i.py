@@ -19,7 +19,7 @@ from videox_fun.models.minimax_h3_image_transformer2d import \
 from videox_fun.pipeline import MiniMaxH3ImagePipeline
 from videox_fun.utils import (MiniMaxH3Scheduler, apply_gpu_memory_mode,
                               convert_model_weight_to_float8, merge_lora,
-                              unmerge_lora, validate_image_lora_head)
+                              unmerge_lora)
 
 # GPU memory mode, which can be chosen in [model_full_load, model_full_load_and_qfloat8, model_cpu_offload, model_cpu_offload_and_qfloat8, model_group_offload, sequential_cpu_offload, text_encoder_offload, text_encoder_offload_and_qfloat8].
 # model_full_load means that the entire model will be moved to the GPU.
@@ -128,12 +128,6 @@ if transformer_path is not None:
             f"{transformer_path} holds {len(u)} key(s) the transformer does not have, e.g. {u[:3]}. A LoRA "
             "checkpoint belongs in `lora_path`, not `transformer_path`."
         )
-
-if lora_path is not None:
-    if os.path.isfile(lora_path) and lora_path.endswith(".safetensors"):
-        if not validate_image_lora_head(lora_path, output_head_type,
-                                        getattr(transformer.config, "single_head_sha256", None)):
-            print("Warning: legacy LoRA has no output-head metadata.")
 
 # Image VAE. The released weights are float32 and the decode runs under float16 autocast, so the VAE is not
 # downcast even when the rest of the pipeline is bfloat16 (this is also how the training scripts load it).

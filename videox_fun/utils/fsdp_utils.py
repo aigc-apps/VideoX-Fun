@@ -5,15 +5,67 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 
-__all__ = ['checkpoint_fsdp_forward', 'release_frozen_fsdp_gradients', 'release_completed_fsdp_gradients', 'release_offloaded_fsdp_gradients', 'release_fsdp_gradients_during_validation', 'release_fsdp_gradients_during_replay', 'configure_fsdp_pageable_cpu_parameters', 'configure_fsdp_precision']
+__all__ = [
+    'checkpoint_fsdp_forward',
+    'clip_fsdp1_trainable_grad_norm',
+    'release_frozen_fsdp_gradients',
+    'release_completed_fsdp_gradients',
+    'release_offloaded_fsdp_gradients',
+    'release_fsdp_gradients_during_validation',
+    'release_fsdp_gradients_during_replay',
+    'configure_fsdp_pageable_cpu_parameters',
+    'configure_fsdp_precision',
+]
 
 
-def _require_cpu_offload_runtime():
-    from packaging.version import Version
+def _require_cpu_offload_runtime(*requirements):
+    """Check only the FSDP1 private interfaces needed by the selected helpers."""
+    import inspect
 
-    if Version(torch.__version__).release[:2] != (2, 7):
-        raise RuntimeError("FSDP CPU-offload memory patches support PyTorch 2.7; "
-                           "validate private runtime contracts before enabling on another version")
+    if not requirements:
+        # The optimizer checkpoint adapter only invokes completed-gradient cleanup.
+        requirements = ("host_cache",)
+    known = {"initializer", "host_cache", "post_reduce"}
+    unknown = set(requirements) - known
+    if unknown:
+        raise ValueError(f"Unknown FSDP CPU-offload runtime requirements: {sorted(unknown)}")
+
+    def accepts(function, *args):
+        if not callable(function):
+            return False
+        try:
+            signature = inspect.signature(function)
+        except (TypeError, ValueError):
+            # Some builds expose callables without an inspectable signature.
+            return True
+        try:
+            signature.bind(*args)
+            return True
+        except TypeError:
+            return False
+
+    missing = []
+    if "initializer" in requirements:
+        try:
+            from torch.distributed.fsdp._flat_param import FlatParamHandle
+            initialize = getattr(FlatParamHandle, "init_flat_param_attributes", None)
+        except ImportError:
+            initialize = None
+        if not callable(initialize):
+            missing.append("FlatParamHandle.init_flat_param_attributes")
+    if "host_cache" in requirements and not callable(getattr(torch._C, "_host_emptyCache", None)):
+        missing.append("torch._C._host_emptyCache")
+    if "post_reduce" in requirements:
+        try:
+            import torch.distributed.fsdp._runtime_utils as runtime
+            callback = getattr(runtime, "_post_reduce_grad_callback", None)
+        except ImportError:
+            callback = None
+        if not accepts(callback, None, None, None):
+            missing.append("FSDP _post_reduce_grad_callback(state, handle, gradient)")
+    if missing:
+        raise RuntimeError("FSDP CPU-offload memory helpers require unavailable runtime interfaces: "
+                           + ", ".join(missing))
 
 
 def checkpoint_fsdp_forward(model, accumulated, *, context_fn=None, **kwargs):
@@ -126,7 +178,7 @@ def release_frozen_fsdp_gradients(model):
     """
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-    _require_cpu_offload_runtime()
+    _require_cpu_offload_runtime("initializer", "host_cache")
 
     if any(parameter.requires_grad for parameter in model.parameters()):
         raise ValueError('Frozen FSDP gradient release requires all parameters to be frozen')
@@ -168,6 +220,29 @@ def release_frozen_fsdp_gradients(model):
     return model
 
 
+def clip_fsdp1_trainable_grad_norm(accelerator, model, trainable_parameters, max_norm):
+    """Clip only optimizer-owned gradients using FSDP's global norm.
+
+    FSDP1 exposes the original parameters when ``use_orig_params`` is enabled.
+    The trainer deliberately leaves frozen parameters requiring gradients for
+    resharding, so discard those unused gradients before asking Accelerate to
+    clip the entire FSDP model. This preserves FSDP's handling of sharded and
+    replicated parameters without counting frozen gradients.
+    """
+    trainable = list(trainable_parameters)
+    all_parameters = list(model.parameters())
+    wanted = {id(parameter) for parameter in trainable}
+    available = {id(parameter) for parameter in all_parameters}
+    if not wanted or not wanted.issubset(available):
+        raise RuntimeError("FSDP optimizer parameters do not match the wrapped model")
+    if not any(registered is model for registered in accelerator._models):
+        raise RuntimeError("FSDP model is not registered with this Accelerator")
+    for parameter in all_parameters:
+        if id(parameter) not in wanted:
+            parameter.grad = None
+    return accelerator.clip_grad_norm_(all_parameters, max_norm)
+
+
 def release_completed_fsdp_gradients(*models):
     """Free unused CPU gradient storage after zero_grad or before resume.
 
@@ -176,7 +251,7 @@ def release_completed_fsdp_gradients(*models):
     """
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-    _require_cpu_offload_runtime()
+    _require_cpu_offload_runtime("host_cache")
 
     for model in models:
         if any(parameter.grad is not None for parameter in model.parameters()):
@@ -215,7 +290,7 @@ def release_offloaded_fsdp_gradients(model):
     import functools
     import torch.distributed.fsdp._runtime_utils as runtime
 
-    _require_cpu_offload_runtime()
+    _require_cpu_offload_runtime("post_reduce")
 
     for module in model.modules():
         module._videox_release_cpu_grad = True
@@ -333,7 +408,7 @@ def configure_fsdp_pageable_cpu_parameters(model):
     """
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-    _require_cpu_offload_runtime()
+    _require_cpu_offload_runtime("initializer")
 
     def initialize_pageable(handle, initialize):
         def wrapped(*args, **kwargs):

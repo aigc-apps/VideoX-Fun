@@ -155,6 +155,45 @@ def _install_accelerate_dispatch():
     implementation.load_fsdp_optimizer = load_optimizer
 
 
+def configure_accelerate_distributed_timeout():
+    """Allow long shared-storage checkpoint operations without changing default behavior.
+
+    An explicit InitProcessGroupKwargs supplied by a caller takes precedence.
+    Set VIDEOX_DISTRIBUTED_TIMEOUT_SECONDS on every rank before creating Accelerator.
+    """
+    import inspect
+    from datetime import timedelta
+
+    from accelerate import Accelerator
+    from accelerate.utils import InitProcessGroupKwargs
+
+    original = Accelerator.__init__
+    if getattr(original, "_videox_timeout_wrapper", False):
+        return
+    signature = inspect.signature(original)
+
+    @functools.wraps(original)
+    def initialize(self, *args, **kwargs):
+        value = os.environ.get("VIDEOX_DISTRIBUTED_TIMEOUT_SECONDS")
+        if not value:
+            return original(self, *args, **kwargs)
+        try:
+            seconds = int(value)
+            if seconds <= 0:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("VIDEOX_DISTRIBUTED_TIMEOUT_SECONDS must be a positive integer") from exc
+        bound = signature.bind(self, *args, **kwargs)
+        handlers = list(bound.arguments.get("kwargs_handlers") or ())
+        if not any(isinstance(handler, InitProcessGroupKwargs) for handler in handlers):
+            handlers.append(InitProcessGroupKwargs(timeout=timedelta(seconds=seconds)))
+            bound.arguments["kwargs_handlers"] = handlers
+        return original(*bound.args, **bound.kwargs)
+
+    initialize._videox_timeout_wrapper = True
+    Accelerator.__init__ = initialize
+
+
 def _install_checkpoint_lifecycle():
     from accelerate import Accelerator
 
@@ -262,6 +301,8 @@ def disable_accelerate_patch(accelerator):
 
 
 install_accelerate_patches()
+if importlib.util.find_spec("accelerate") is not None:
+    configure_accelerate_distributed_timeout()
 
 # Load training support once without importing optional image/video utilities.
 # Register the canonical name temporarily during execution for dataclasses;

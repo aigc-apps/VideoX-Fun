@@ -20,7 +20,14 @@ def cfg_skip():
                 raise ValueError("No input tensor found in args or kwargs")
             
             bs = len(main_input)
-            if bs >= 2 and self.cfg_skip_ratio is not None and self.current_steps >= self.num_inference_steps * (1 - self.cfg_skip_ratio):
+            # Some models represent one sample with several consecutive batch
+            # entries (for example the six cameras of a multiview scene).
+            # Keep those entries together when splitting conditional batches.
+            group_size = getattr(self, "cfg_batch_group_size", 1)
+            if not isinstance(group_size, int) or group_size < 1:
+                raise ValueError("cfg_batch_group_size must be a positive integer")
+            can_split = bs >= 2 * group_size and (group_size == 1 or bs % (2 * group_size) == 0)
+            if can_split and self.cfg_skip_ratio is not None and self.current_steps >= self.num_inference_steps * (1 - self.cfg_skip_ratio):
                 bs_half = int(bs // 2)
                 
                 new_x = main_input[bs_half:]
@@ -47,7 +54,7 @@ def cfg_skip():
             
             new_bs          = len(new_x)
             new_bs_half     = int(new_bs // 2)
-            if new_bs >= 2:
+            if new_bs >= 2 * group_size and (group_size == 1 or new_bs % (2 * group_size) == 0):
                 # cond
                 args_i = [
                     arg[new_bs_half:] if
@@ -90,7 +97,7 @@ def cfg_skip():
             else:
                 result = func(self, *new_args, **new_kwargs)
 
-            if bs >= 2 and self.cfg_skip_ratio is not None and self.current_steps >= self.num_inference_steps * (1 - self.cfg_skip_ratio):
+            if can_split and self.cfg_skip_ratio is not None and self.current_steps >= self.num_inference_steps * (1 - self.cfg_skip_ratio):
                 result = torch.cat([result, result], dim=0)
 
             return result

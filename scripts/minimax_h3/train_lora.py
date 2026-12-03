@@ -902,6 +902,18 @@ def main():
         fsdp_stage = 0
         print("DeepSpeed/FSDP is not enabled.")
 
+    # FSDP1 re-exposes old sharded gradient views after moving a zeroed model
+    # CPU -> GPU. Reset only at the start of a new accumulation window.
+    reset_fsdp_offload_grads = (
+        args.low_vram and fsdp_plugin is not None and not getattr(accelerator, "is_fsdp2", False)
+    )
+    if reset_fsdp_offload_grads and args.gradient_accumulation_steps > 1:
+        # Unsynchronized FSDP gradients are unsharded and cannot safely be
+        # moved between devices. Synchronize each microbatch while retaining
+        # Accelerator's normal optimizer-step accumulation schedule.
+        accelerator.gradient_state.plugin_kwargs["sync_each_batch"] = True
+        accelerator.print("FSDP low_vram: synchronizing each accumulation microbatch before offload.")
+
     logging.basicConfig(format="%(asctime)s - %(levelname)s - %(name)s - %(message)s", datefmt="%m/%d/%Y %H:%M:%S", level=logging.INFO)
     logger.info(accelerator.state, main_process_only=False)
     if accelerator.is_local_main_process:
@@ -1655,6 +1667,8 @@ def main():
         disable=not accelerator.is_local_main_process,
     )
 
+    needs_offload_grad_reset = reset_fsdp_offload_grads
+
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         train_video_loss = 0.0
@@ -1849,6 +1863,11 @@ def main():
 
                 if args.low_vram:
                     transformer.to(device)
+                    if needs_offload_grad_reset:
+                        # Moving FSDP1 can restore stale flat-gradient views even
+                        # after optimizer.zero_grad(); clear them on the new device.
+                        transformer.zero_grad(set_to_none=True)
+                        needs_offload_grad_reset = False
                     # Move encoded latents back to GPU for noising and forward.
                     target_latents = target_latents.to(device)
                     prompt_embeds = prompt_embeds.to(device)
@@ -2011,10 +2030,16 @@ def main():
                 # Backpropagate
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
+                    if fsdp_plugin is not None and not getattr(accelerator, "is_fsdp2", False):
+                        accelerator.unscale_gradients()
+                        transformer.clip_grad_norm_(args.max_grad_norm)
+                    else:
+                        accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
+                if reset_fsdp_offload_grads and accelerator.sync_gradients:
+                    needs_offload_grad_reset = True
                 del target_latents, x0_rows, noise_rows, xt_rows, layout, video_output, audio_output
 
             # Checks if the accelerator has performed an optimization step behind the scenes

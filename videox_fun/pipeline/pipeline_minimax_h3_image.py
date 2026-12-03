@@ -324,6 +324,8 @@ class MiniMaxH3ImagePipeline(DiffusionPipeline):
 
     model_cpu_offload_seq = "text_encoder->transformer->vae"
     _callback_tensor_inputs = ["latents", "prompt_embeds"]
+    # The shared prompt encoder also uses the video pipeline's Qwen3-VL token types.
+    _mm_token_type_ids = MiniMaxH3Pipeline._mm_token_type_ids
 
     def _transformer_is_fsdp(self):
         r"""
@@ -384,7 +386,8 @@ class MiniMaxH3ImagePipeline(DiffusionPipeline):
 
         Components are assembled locally because the released root `model_index.json` names native classes.
         An original `transformer/` is preferred and streamed through the native loader; otherwise the converted
-        `transformer_diffusers/` is used. A non-local path (a repo id) is left to diffusers' own wiring.
+        `transformer_diffusers/` is used. A Hub repo id is downloaded selectively and assembled by the same loader;
+        this avoids downloading both transformer layouts. Unsupported loading options are rejected.
 
         Args:
             pretrained_model_name_or_path (`str` or `os.PathLike`):
@@ -393,17 +396,52 @@ class MiniMaxH3ImagePipeline(DiffusionPipeline):
                 Dtype of the transformer and the text encoder; `None` keeps the released bfloat16. The VAE always
                 stays float32 as released, regardless of this argument.
             output_head_type (`str`, defaults to `"single"`): Select `"pdd"` to use the released six PDD heads.
+            cache_dir, force_download, local_files_only, revision, token (*optional*): Hugging Face Hub download options.
         """
         import os
 
         path = pretrained_model_name_or_path
-        torch_dtype = kwargs.pop("torch_dtype", kwargs.pop("dtype", None))
+        torch_dtype = kwargs.pop("torch_dtype", None)
+        dtype = kwargs.pop("dtype", None)
+        if torch_dtype is not None and dtype is not None and torch_dtype != dtype:
+            raise ValueError("Conflicting torch_dtype and dtype for the Image pipeline")
+        torch_dtype = torch_dtype if torch_dtype is not None else dtype
         output_head_type = kwargs.pop("output_head_type", "single")
+        if output_head_type not in ("single", "pdd"):
+            raise ValueError(f"Unsupported Image output_head_type: {output_head_type!r}")
 
         if not os.path.isdir(path):
-            if output_head_type != "single":
-                raise ValueError("Explicit Image output-head selection requires a local model snapshot")
-            return super().from_pretrained(path, torch_dtype=torch_dtype, **kwargs)
+            import re
+            from huggingface_hub import snapshot_download
+
+            options = {key: kwargs.pop(key) for key in
+                       ("cache_dir", "force_download", "local_files_only", "revision", "token") if key in kwargs}
+            if kwargs:
+                raise ValueError(f"Unsupported Image pipeline loading options: {sorted(kwargs)}")
+            repo_id = os.fspath(path)
+            path = snapshot_download(
+                repo_id=repo_id,
+                allow_patterns=["model_index.json", "processor/**", "scheduler/**", "text_encoder/**",
+                                "tokenizer/**", "transformer/**", "vae_diffusers/**", "pdd_config.json",
+                                "pdd_fused_heads.safetensors", "original_output_head.safetensors"],
+                **options,
+            )
+            # Keep fallback components on the exact same Hub revision if the branch moves between calls.
+            revision = os.path.basename(os.path.normpath(path))
+            if re.fullmatch(r"[a-fA-F0-9]{40}", revision):
+                options["revision"] = revision
+            fallback = []
+            if not any(os.path.isdir(os.path.join(path, name)) for name in ("transformer", "transformer_diffusers")):
+                fallback.append("transformer_diffusers/**")
+            if not any(os.path.isdir(os.path.join(path, name)) for name in ("vae_diffusers", "vae")):
+                fallback.append("vae/**")
+            if fallback:
+                fallback_path = snapshot_download(repo_id=repo_id, allow_patterns=fallback, **options)
+                if os.path.realpath(fallback_path) != os.path.realpath(path):
+                    raise RuntimeError("Hub returned different revisions while downloading Image components")
+
+        if kwargs:
+            raise ValueError(f"Unsupported local Image pipeline loading options: {sorted(kwargs)}")
 
         from ..models import (Qwen2TokenizerFast,
                               Qwen3VLForConditionalGeneration,
@@ -681,7 +719,7 @@ class MiniMaxH3ImagePipeline(DiffusionPipeline):
             image = [self.image_processor.resize(frame, height, width) for frame in image]
             if output_type == "pil":
                 return image
-            image = self.image_processor.pil_to_tensor(image).permute(0, 3, 1, 2).float() / 255.0
+            image = self.image_processor.numpy_to_pt(self.image_processor.pil_to_numpy(image))
         return self.image_processor.postprocess(image, output_type=output_type)
 
     @torch.no_grad()
@@ -755,6 +793,9 @@ class MiniMaxH3ImagePipeline(DiffusionPipeline):
         height = MINIMAX_H3_IMAGE_DEFAULT_SIZE if height is None else height
         width = MINIMAX_H3_IMAGE_DEFAULT_SIZE if width is None else width
         self.check_inputs(prompt, height, width, min_generation_area)
+        invalid_callback_inputs = set(callback_on_step_end_tensor_inputs) - set(self._callback_tensor_inputs)
+        if invalid_callback_inputs:
+            raise ValueError(f"Unsupported callback tensor inputs: {sorted(invalid_callback_inputs)}")
         self._attention_kwargs = attention_kwargs
         device = self._execution_device
 
@@ -864,6 +905,7 @@ class MiniMaxH3ImagePipeline(DiffusionPipeline):
                         callback_kwargs[tensor_name] = locals()[tensor_name]
                     callback_outputs = callback_on_step_end(self, i, t, callback_kwargs) or {}
                     latents = callback_outputs.pop("latents", latents)
+                    prompt_embeds = callback_outputs.pop("prompt_embeds", prompt_embeds)
 
                 progress_bar.update()
 

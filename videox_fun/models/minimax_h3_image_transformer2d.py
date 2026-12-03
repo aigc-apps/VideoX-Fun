@@ -26,7 +26,6 @@ model. The released image checkpoint also supplies six PDD output heads; using t
 released image backbone remains guidance-distilled in either mode.
 """
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Optional, Tuple, Union
@@ -132,18 +131,15 @@ def resolve_original_image_output_head(model_path, subfolder=None):
     )
 
 
-def image_output_head_sha256(weight, bias):
-    """Fingerprint FP32 projection tensors in the released shard's byte order."""
-    if weight.dtype != torch.float32 or bias.dtype != torch.float32:
-        raise ValueError(f"Original output head must be FP32; got {weight.dtype} / {bias.dtype}")
+
+def _validate_original_image_output_head(weight, bias):
+    """Validate the structure of an extracted single output projection."""
+    if not weight.is_floating_point() or not bias.is_floating_point():
+        raise ValueError("Original output head tensors must be floating point")
     if weight.ndim != 2 or bias.ndim != 1 or weight.shape[0] != bias.shape[0]:
         raise ValueError(f"Invalid single output head shapes: {tuple(weight.shape)}, {tuple(bias.shape)}")
     if not torch.isfinite(weight).all() or not torch.isfinite(bias).all():
         raise ValueError("Original single output head contains non-finite values")
-    digest = hashlib.sha256()
-    digest.update(bias.detach().cpu().contiguous().numpy().tobytes())
-    digest.update(weight.detach().cpu().contiguous().numpy().tobytes())
-    return digest.hexdigest()
 
 
 def _read_tensors(path, keys):
@@ -194,7 +190,8 @@ def load_original_image_output_head(source):
         raise FileNotFoundError(f"Original single output head not found: {path}")
     weight = weight.contiguous()
     bias = bias.contiguous()
-    return weight, bias, image_output_head_sha256(weight, bias)
+    _validate_original_image_output_head(weight, bias)
+    return weight, bias
 
 
 # Streaming loader for the released native Image transformer.
@@ -308,9 +305,6 @@ def load_original_image_transformer(cls, directory, model_root, torch_dtype=None
     meta = [name for name, parameter in model.named_parameters() if parameter.is_meta]
     if meta:
         raise ValueError(f"Native Image transformer has uninitialized parameters: {meta[:5]}")
-    if output_head_type == "single":
-        model.register_to_config(single_head_sha256=image_output_head_sha256(model.proj_out.weight,
-                                                                            model.proj_out.bias))
     if device is not None:
         model.to(device)
     return model.eval()
@@ -368,8 +362,6 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3MixedPrecisionLoaderMixin, Model
             Epsilon of the token refiner output norm and of `norm_out`.
         output_head_type (`str`, defaults to `"single"`):
             `"pdd"` uses per-step output heads; `"single"` uses one shared output projection.
-        single_head_sha256 (`str`, *optional*):
-            Fingerprint of the original single output projection used to initialize this model.
         num_pdd_heads (`int`, *optional*):
             One for the single projection; six by default when PDD is explicitly selected.
     """
@@ -405,7 +397,6 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3MixedPrecisionLoaderMixin, Model
         final_norm_eps: float = 1e-5,
         num_pdd_heads: Optional[int] = None,
         output_head_type: str = "single",
-        single_head_sha256: Optional[str] = None,
     ) -> None:
         super().__init__()
 
@@ -572,9 +563,6 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3MixedPrecisionLoaderMixin, Model
             raise ValueError(f"Image transformer checkpoint left parameters uninitialized: {meta[:5]}")
         if head_source is not None:
             model.use_single_output_head(head_source)
-        elif output_head_type == "single" and not getattr(model.config, "single_head_sha256", None):
-            digest = image_output_head_sha256(model.proj_out.weight, model.proj_out.bias)
-            model.register_to_config(single_head_sha256=digest)
         return (model, info) if wants_loading_info else model
 
     @classmethod
@@ -596,10 +584,10 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3MixedPrecisionLoaderMixin, Model
 
         Call before FSDP/DeepSpeed wrapping and LoRA injection. `source` is an
         extracted head safetensors file, an official raw shard, or an official raw
-        model snapshot. The returned fingerprint can be stored with an adapter.
+        model snapshot.
         """
 
-        weight, bias, digest = load_original_image_output_head(source)
+        weight, bias = load_original_image_output_head(source)
         old = self.proj_out if self.config.output_head_type == "single" else self.pdd_proj_out[0]
         if old.weight.device.type == "meta":
             raise ValueError("Load the transformer weights before selecting the single output head")
@@ -618,8 +606,7 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3MixedPrecisionLoaderMixin, Model
         if hasattr(self, "pdd_proj_out"):
             del self.pdd_proj_out
         self.proj_out = new
-        self.register_to_config(output_head_type="single", num_pdd_heads=1, single_head_sha256=digest)
-        return digest
+        self.register_to_config(output_head_type="single", num_pdd_heads=1)
 
     def _set_gradient_checkpointing(self, *args, **kwargs):
         if "value" in kwargs:

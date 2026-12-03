@@ -189,14 +189,14 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
     --fsdp_sharding_strategy "FULL_SHARD" --fsdp_state_dict_type=SHARDED_STATE_DICT \
     --fsdp_backward_prefetch "BACKWARD_PRE" --fsdp_cpu_ram_efficient_loading False \
     scripts/minimax_h3_image/train.py \
-  --pretrained_model_name_or_path=$MODEL_NAME \
-  --train_data_dir=$DATASET_NAME \
-  --train_data_meta=$DATASET_META_NAME \
+  --pretrained_model_name_or_path="$MODEL_NAME" \
+  --train_data_dir="$DATASET_NAME" \
+  --train_data_meta="$DATASET_META_NAME" \
   --image_sample_size=1024 \
   --train_batch_size=1 \
   --dataloader_num_workers=4 \
   --num_train_epochs=100 \
-  --checkpointing_steps=500 \
+  --checkpointing_steps=50 \
   --learning_rate=1e-5 \
   --lr_scheduler="constant_with_warmup" \
   --lr_warmup_steps=100 \
@@ -235,12 +235,13 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
 | `--min_generation_area` | 仅作用于验证样本的面积下限，默认为 `image_sample_size ** 2` | 4194304 |
 | `--train_batch_size` | 保持为 1，见上文说明 | 1 |
 | `--gradient_accumulation_steps` | 梯度累积步数（等效更大 batch） | 1 |
+| `--distributed_timeout` | 分布式集合通信的超时秒数，包括等待其他 rank 保存 checkpoint；存储较慢时可调大 | 7200 |
 | `--sigma_shift` | 对采样的 sigma 施加指数偏移。1.0 与发布的 image 网格一致；更大值把训练重心移向噪声端 | 1.0 |
-| `--uniform_sampling` | 均匀采样 sigma，而非 logit-normal 加权 | - |
-| `--weighting_scheme` | loss 加权方式：`sigma_sqrt`、`logit_normal`、`mode`、`cosmap`、`none` | `none` |
+| `--uniform_sampling` | 均匀采样 sigma，独立于 loss 加权 | - |
+| `--weighting_scheme` | `sigma_sqrt`、`cosmap` 加权 loss；`logit_normal`、`mode` 控制非均匀采样；`none` 为均匀 loss | `none` |
 | `--enable_bucket` | 按长宽比分组，图像既不裁剪也不填充 | - |
 | `--random_hw_adapt` | 额外把每个 batch 随机缩放到画布的某个比例，属数据增强 | - |
-| `--low_vram` | VAE 与条件器常驻 CPU，仅在编码时上卡 | - |
+| `--low_vram` | VAE 与条件器仅在编码时上卡；使用 torch AdamW 的普通全参训练或 FSDP1 训练时，优化器动量在更新之间放在 CPU，更新时移回 GPU，速度会受传输影响；动量精度保持不变（默认 FP32 主权重时为 FP32） | - |
 | `--gradient_checkpointing_save_on_cpu` | 重算所需的激活值存放在主存；更慢但省显存 | - |
 | `--checkpointing_steps` | 每 N 步保存一次 checkpoint | 500 |
 | `--resume_from_checkpoint` | 从指定 checkpoint 续训，`"latest"` 自动选择最近一个 | None |
@@ -249,6 +250,10 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
 | `--validation_prompts` / `--validation_steps` / `--validation_epochs` | 定期生成样图，见 **3.4** | - |
 
 训练目标与采样器积分的 rectified-flow 目标一致：模型输入为 `x_t = t * x0 + (1 - t) * noise`，其中 `t = 1 - sigma`（`t = 1` 为干净图像，与 Wan 系列脚本相反），回归目标为 `x0 - noise`。条件行会做噪声增强且不参与监督。所有时间步共用原始单投影 `proj_out`。
+
+全参 checkpoint 保存主模型、优化器、学习率调度和各 rank 的训练噪声随机数。续训时根据步数恢复数据轮次和批次位置；旧 checkpoint 若没有训练噪声随机数，会使用新的随机数流。多 worker 数据增强的随机状态不保证逐位复现。启用 EMA 时，`transformer/` 保留与优化器匹配的主模型，`transformer_ema/` 单独保存 EMA 权重。
+
+续训时，检查点会保存数据打乱种子及独立的训练噪声随机状态。旧检查点若没有种子，请显式指定原来的 `--seed`；多 worker 的数据增强仍不保证逐位复现。`--uniform_sampling` 只控制 sigma 采样；`sigma_sqrt` 和 `cosmap` 还会对 loss 加权，`sigma_sqrt` 的 sigma 会在零处截断到浮点精度，避免除零。`logit_normal` 和 `mode` 在非均匀采样时改变采样分布。
 
 ### 3.4 训练验证
 
@@ -266,6 +271,7 @@ accelerate launch --mixed_precision="bf16" --use_fsdp ... scripts/minimax_h3_ima
 - 验证调用 `MiniMaxH3ImagePipeline`，使用单投影，默认 40 步、shift 12。每条 prompt 还需要一次 Qwen3-VL 条件器前向，验证期间进度条会暂停计时。
 - 验证默认按 `--image_sample_size` 生成方图；要与竖图训练数据的画幅一致，可追加 `--fix_sample_size 1152 896`（高 宽），它会把训练画布与验证样图固定为同一非方形画幅。两个训练脚本还支持 `--validation_num_inference_steps` 与 `--validation_flow_shift` 覆盖验证调度。
 - 验证样图写入 `output_dir/sample/sample-{step}-rank{rank}-image-{i}.png`，第一个训练 batch 写入 `output_dir/sanity_check/`，扫一眼即可确认数据通路。
+- `--validation_before_training` 会在新 run 的第 0 步先生成验证样图，需同时提供 `--validation_prompts`。
 - `--train_mode=edit` 时，用 `--validation_image_paths` 为每条 prompt 按同序配一张参考图。
 
 ### 3.5 图像编辑训练
@@ -286,14 +292,14 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
     --fsdp_sharding_strategy "FULL_SHARD" --fsdp_state_dict_type=SHARDED_STATE_DICT \
     --fsdp_backward_prefetch "BACKWARD_PRE" --fsdp_cpu_ram_efficient_loading False \
     scripts/minimax_h3_image/train.py \
-  --pretrained_model_name_or_path=$MODEL_NAME \
-  --train_data_dir=$DATASET_NAME \
-  --train_data_meta=$DATASET_META_NAME \
+  --pretrained_model_name_or_path="$MODEL_NAME" \
+  --train_data_dir="$DATASET_NAME" \
+  --train_data_meta="$DATASET_META_NAME" \
   --image_sample_size=1024 \
   --train_batch_size=1 \
   --dataloader_num_workers=4 \
   --num_train_epochs=100 \
-  --checkpointing_steps=500 \
+  --checkpointing_steps=50 \
   --learning_rate=1e-5 \
   --lr_scheduler="constant_with_warmup" \
   --lr_warmup_steps=100 \
@@ -326,9 +332,9 @@ DeepSpeed-Zero-2 只在 rank 间切分优化器状态与梯度，每卡仍常驻
 
 ```bash
 accelerate launch --use_deepspeed --deepspeed_config_file config/zero_stage2_config.json --deepspeed_multinode_launcher standard scripts/minimax_h3_image/train.py \
-  --pretrained_model_name_or_path=$MODEL_NAME \
-  --train_data_dir=$DATASET_NAME \
-  --train_data_meta=$DATASET_META_NAME \
+  --pretrained_model_name_or_path="$MODEL_NAME" \
+  --train_data_dir="$DATASET_NAME" \
+  --train_data_meta="$DATASET_META_NAME" \
   # ...（3.2 的参数，去掉 FSDP 相关旗标）
 ```
 
@@ -365,7 +371,7 @@ accelerate launch --config_file multi_node_yaml/zero_stage2.yaml \
 
 ### 4.1 推理参数解析
 
-推理入口为 `examples/minimax_h3_image/predict_t2i.py` 与 `examples/minimax_h3_image/predict_i2i_edit.py`，通过修改文件顶部的变量来配置。
+推理入口为 `examples/minimax_h3_image/predict_t2i.py` 与 `examples/minimax_h3_image/predict_i2i_edit.py`。模型目录可通过 `MODEL_NAME` 环境变量设置，其他选项可修改文件顶部的变量。
 
 **关键参数说明**：
 
@@ -391,7 +397,7 @@ accelerate launch --config_file multi_node_yaml/zero_stage2.yaml \
 
 默认单投影可设置 `num_inference_steps` 和 `flow_shift`，默认分别为 40 和 12。已发布 backbone 已内化 guidance，不支持单独设置 `guidance_scale` 或 `negative_prompt`。原始 transformer 自带单投影；若只有 PDD 转换版，则需将 `original_output_head.safetensors` 放入模型根目录（见 **3.1**）。
 
-**PDD（六步推理与微调）。** Parallel Decoding Distillation（PDD，[arXiv 2607.26004](https://arxiv.org/abs/2607.26004)）把 flow 模型变成并行解码器；发布的 Image 权重含六个 PDD 输出头，使用固定六步调度。推理时将 `output_head_type` 设为 `"pdd"` 即可选用，或 `MiniMaxH3ImagePipeline.from_pretrained(model_root, output_head_type="pdd")`。原始 transformer 模式下，PDD 头从模型根目录的 `pdd_fused_heads.safetensors` 与 `pdd_config.json` 读取；转换版直接读取 `pdd_proj_out`。PDD 使用固定六步调度，不接受自定义 `flow_shift`。 两个 Image 训练入口也可通过 `--output_head_type=pdd` 基于这些头进行普通 flow-matching 微调；LoRA 训练只更新适配器，输出头保持冻结。两个入口均不会运行仓库通用 PDD 的教师蒸馏。`train_lora.py` 还支持 `--pdd_discrete_timestep`，在发布的六个时间节点上训练。
+**PDD（仅推理）。** 发布的 Image 权重包含六个预融合 PDD 输出头，使用固定六步调度。推理时在示例中设置 `output_head_type = "pdd"`，或使用 `MiniMaxH3ImagePipeline.from_pretrained(model_root, output_head_type="pdd")`。保持 `num_inference_steps` 和 `flow_shift` 为 `None` 即可使用发布的调度。原始 transformer 模式从模型根目录的 `pdd_fused_heads.safetensors` 和 `pdd_config.json` 读取这些头，转换版读取 `pdd_proj_out`。全参和 LoRA 训练均只使用共享单投影。
 
 **显存管理模式说明**：
 
@@ -421,7 +427,7 @@ python examples/minimax_h3_image/predict_i2i_edit.py
 # 根据显卡显存选择
 GPU_memory_mode = "model_group_offload"
 # 模型路径
-model_name = "models/Diffusion_Transformer/MiniMax-H3-Image"
+model_name = os.environ.get("MODEL_NAME", "models/Diffusion_Transformer/MiniMax-H3-Image")
 # 全量微调权重，如 "output_dir_minimax_h3_image/checkpoint-500/transformer"
 transformer_path = None
 # LoRA 权重，如 "output_dir_minimax_h3_image_lora/checkpoint-500.safetensors"
@@ -432,7 +438,7 @@ prompt = "A red fox trotting through a snowy pine forest, snow crunching underfo
 
 #### LoRA 与输出头
 
-两个脚本都默认 `output_head_type = "single"`；设置 `lora_path` 后，推理通过仓库已有的 `merge_lora` / `unmerge_lora` 合并和撤销 LoRA。支持本仓库导出的 kohya 与 PEFT 线性层格式。将 LoRA 合并进 BF16 底座可能舍入较小的更新，因此推理结果可能与单独计算 LoRA 的训练验证有所不同。不加载 LoRA 时保持 `lora_path = None`；全参训练得到的 transformer 目录用 `transformer_path`。图像编辑的参考图在 `predict_i2i_edit.py` 的 `images` 中按序列出。默认返回 1024×1024，生成画布最小面积为 2048×2048（`sample_size`、`min_generation_area`）。没有头元数据的 LoRA 在推理时只会触发告警，使用前请自行确认来源。更换投影不改变其余 backbone 的权重，40 步单头也不保证训练收敛或画质优于官方六步 PDD。
+两个脚本都默认 `output_head_type = "single"`；设置 `lora_path` 后，推理在量化和多卡分片前，通过仓库已有的 `merge_lora` 合并 LoRA。支持本仓库导出的 kohya 与 PEFT 线性层格式。将 LoRA 合并进 BF16 底座可能舍入较小的更新，因此推理结果可能与单独计算 LoRA 的训练验证有所不同。不加载 LoRA 时保持 `lora_path = None`；全参训练得到的 transformer 目录用 `transformer_path`。图像编辑的参考图在 `predict_i2i_edit.py` 的 `images` 中按序列出。默认返回 1024×1024，生成画布最小面积为 2048×2048（`sample_size`、`min_generation_area`）。没有头元数据的 LoRA 在推理时只会触发告警，使用前请自行确认来源。更换投影不改变其余 backbone 的权重，40 步单头也不保证训练收敛或画质优于官方六步 PDD。
 
 ### 4.3 多卡并行推理
 

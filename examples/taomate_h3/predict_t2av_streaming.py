@@ -41,8 +41,7 @@ from videox_fun.utils import (MiniMaxH3Scheduler, apply_gpu_memory_mode,
 GPU_memory_mode     = "model_group_offload"
 # Multi GPUs config. Streaming inference runs the whole attention sequence on one GPU (the persistent
 # K/V cache must stay whole-sequence on one device), so keep ulysses_degree = ring_degree = 1 and the
-# FSDP switches off. To generate many prompts with one prompt per GPU, use
-# `examples/taomate_h3/_predict_t2av_streaming_list.py` instead.
+# FSDP switches off.
 ulysses_degree      = 1
 ring_degree         = 1
 fsdp_dit            = False

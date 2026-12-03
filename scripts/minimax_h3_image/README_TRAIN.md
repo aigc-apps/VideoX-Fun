@@ -189,14 +189,14 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
     --fsdp_sharding_strategy "FULL_SHARD" --fsdp_state_dict_type=SHARDED_STATE_DICT \
     --fsdp_backward_prefetch "BACKWARD_PRE" --fsdp_cpu_ram_efficient_loading False \
     scripts/minimax_h3_image/train.py \
-  --pretrained_model_name_or_path=$MODEL_NAME \
-  --train_data_dir=$DATASET_NAME \
-  --train_data_meta=$DATASET_META_NAME \
+  --pretrained_model_name_or_path="$MODEL_NAME" \
+  --train_data_dir="$DATASET_NAME" \
+  --train_data_meta="$DATASET_META_NAME" \
   --image_sample_size=1024 \
   --train_batch_size=1 \
   --dataloader_num_workers=4 \
   --num_train_epochs=100 \
-  --checkpointing_steps=500 \
+  --checkpointing_steps=50 \
   --learning_rate=1e-5 \
   --lr_scheduler="constant_with_warmup" \
   --lr_warmup_steps=100 \
@@ -235,12 +235,13 @@ A copy of the launcher is provided as `scripts/minimax_h3_image/train.sh`.
 | `--min_generation_area` | Area floor of the validation samples only; defaults to `image_sample_size ** 2` | 4194304 |
 | `--train_batch_size` | Kept at 1, see the note above | 1 |
 | `--gradient_accumulation_steps` | Gradient accumulation steps (equivalent to larger batch) | 1 |
+| `--distributed_timeout` | Timeout in seconds for distributed collectives, including ranks waiting for checkpoint I/O; increase for slow storage | 7200 |
 | `--sigma_shift` | Exponential shift applied to the sampled sigma. 1.0 matches the released image grid; a larger value moves training mass to the noisy end | 1.0 |
-| `--uniform_sampling` | Uniform sigma draw instead of the logit-normal weighting | - |
-| `--weighting_scheme` | Loss weighting: `sigma_sqrt`, `logit_normal`, `mode`, `cosmap`, `none` | `none` |
+| `--uniform_sampling` | Uniform sigma draw, independently of loss weighting | - |
+| `--weighting_scheme` | `sigma_sqrt` and `cosmap` weight the loss; `logit_normal` and `mode` control non-uniform sampling; `none` uses unweighted loss | `none` |
 | `--enable_bucket` | Group samples by aspect ratio so nothing is cropped or padded | - |
 | `--random_hw_adapt` | additionally rescale each batch to a random fraction of the canvas, an augmentation | - |
-| `--low_vram` | Keep the VAE and the conditioner on CPU, move them per encode | - |
+| `--low_vram` | Move the VAE and conditioner per encode. For full training with torch AdamW and plain/FSDP1, keep optimizer moments on CPU between GPU updates, trading transfer time for memory; their dtype is unchanged (FP32 with default FP32 master weights) | - |
 | `--gradient_checkpointing_save_on_cpu` | Store recomputed activations in host RAM; slower, saves the activation footprint | - |
 | `--checkpointing_steps` | Save checkpoint every N steps | 500 |
 | `--resume_from_checkpoint` | Resume training from checkpoint path, use `"latest"` to auto-select latest | None |
@@ -249,6 +250,10 @@ A copy of the launcher is provided as `scripts/minimax_h3_image/train.sh`.
 | `--validation_prompts` / `--validation_steps` / `--validation_epochs` | Periodic sample generation, see **3.4** | - |
 
 Training minimizes the same rectified-flow objective the sampler integrates: the model input is `x_t = t * x0 + (1 - t) * noise` with `t = 1 - sigma` (`t = 1` is the clean image, the opposite of the Wan scripts), and the regression target is `x0 - noise`. Conditioning rows are noise-augmented and never supervised. All timesteps share the original single `proj_out`.
+
+Full-training checkpoints save the live model, optimizer, scheduler and each rank's training-noise RNG. Resume reconstructs the epoch and batch offset from the step; older checkpoints without the private RNG use a fresh stream. Multi-worker data augmentation is not guaranteed to replay bit for bit. With EMA enabled, `transformer/` keeps the live model paired with its optimizer and `transformer_ema/` holds the EMA weights separately.
+
+A state checkpoint preserves both the data-shuffle seed and the independent training-noise RNG. For old checkpoints without a seed, pass the original `--seed`; multi-worker augmentation is not guaranteed bit for bit. `--uniform_sampling` controls only the sigma draw: `sigma_sqrt` and `cosmap` also weight the loss, with `sigma_sqrt` clamped at machine epsilon to avoid division by zero. `logit_normal` and `mode` change the non-uniform sampling distribution.
 
 ### 3.4 Training Validation
 
@@ -266,6 +271,7 @@ accelerate launch --mixed_precision="bf16" --use_fsdp ... scripts/minimax_h3_ima
 - Validation uses `MiniMaxH3ImagePipeline` with the single projection, defaulting to 40 steps and shift 12. Each prompt also requires one Qwen3-VL conditioner pass; the progress bar pauses while validation runs.
 - Validation generates square images at `--image_sample_size` by default; to match portrait training data append `--fix_sample_size 1152 896` (height width), which pins the training canvas and the validation samples to the same non-square shape. Both training scripts also accept `--validation_num_inference_steps` and `--validation_flow_shift` to override the validation schedule.
 - Validation images are written to `output_dir/sample/sample-{step}-rank{rank}-image-{i}.png`, and the first training batch to `output_dir/sanity_check/` so a glance confirms the data pipe.
+- `--validation_before_training` generates step-0 samples for a new run and requires `--validation_prompts`.
 - Under `--train_mode=edit`, pair each prompt with a reference through `--validation_image_paths`, one path per prompt in the same order.
 
 ### 3.5 Image Editing Training
@@ -286,14 +292,14 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
     --fsdp_sharding_strategy "FULL_SHARD" --fsdp_state_dict_type=SHARDED_STATE_DICT \
     --fsdp_backward_prefetch "BACKWARD_PRE" --fsdp_cpu_ram_efficient_loading False \
     scripts/minimax_h3_image/train.py \
-  --pretrained_model_name_or_path=$MODEL_NAME \
-  --train_data_dir=$DATASET_NAME \
-  --train_data_meta=$DATASET_META_NAME \
+  --pretrained_model_name_or_path="$MODEL_NAME" \
+  --train_data_dir="$DATASET_NAME" \
+  --train_data_meta="$DATASET_META_NAME" \
   --image_sample_size=1024 \
   --train_batch_size=1 \
   --dataloader_num_workers=4 \
   --num_train_epochs=100 \
-  --checkpointing_steps=500 \
+  --checkpointing_steps=50 \
   --learning_rate=1e-5 \
   --lr_scheduler="constant_with_warmup" \
   --lr_warmup_steps=100 \
@@ -326,9 +332,9 @@ DeepSpeed-Zero-2 keeps a full copy of the backbone on every GPU and shards only 
 
 ```bash
 accelerate launch --use_deepspeed --deepspeed_config_file config/zero_stage2_config.json --deepspeed_multinode_launcher standard scripts/minimax_h3_image/train.py \
-  --pretrained_model_name_or_path=$MODEL_NAME \
-  --train_data_dir=$DATASET_NAME \
-  --train_data_meta=$DATASET_META_NAME \
+  --pretrained_model_name_or_path="$MODEL_NAME" \
+  --train_data_dir="$DATASET_NAME" \
+  --train_data_meta="$DATASET_META_NAME" \
   # ... (the parameters of 3.2, without the FSDP flags)
 ```
 
@@ -391,7 +397,7 @@ The inference entries are `examples/minimax_h3_image/predict_t2i.py` and `exampl
 
 The default single projection accepts `num_inference_steps` and `flow_shift` (40 and 12 by default). Guidance is distilled into the released backbone, so `guidance_scale` and `negative_prompt` are not supported. The native transformer already contains its single projection; when only the PDD diffusers checkpoint is available, place `original_output_head.safetensors` in the model root (see **3.1**).
 
-**PDD (six-step inference and fine-tuning).** Parallel Decoding Distillation (PDD, [arXiv 2607.26004](https://arxiv.org/abs/2607.26004)) turns the flow model into a parallel decoder; the released Image checkpoint ships six PDD output heads on a fixed six-step schedule. Select them at inference with `output_head_type = "pdd"`, or `MiniMaxH3ImagePipeline.from_pretrained(model_root, output_head_type="pdd")`. In native-transformer mode the heads are read from `pdd_fused_heads.safetensors` and `pdd_config.json` at the model root; the converted checkpoint reads `pdd_proj_out`. PDD uses the fixed six-step grid and does not accept a custom `flow_shift`. Both Image training scripts also accept `--output_head_type=pdd` for ordinary flow-matching fine-tuning; LoRA training updates adapters while keeping the heads frozen. Neither script runs the repository's PDD teacher distillation. `train_lora.py` additionally accepts `--pdd_discrete_timestep` to train at the six released nodes.
+**PDD (inference only).** The released Image checkpoint includes six pre-fused PDD output heads and a fixed six-step schedule. For inference, set `output_head_type = "pdd"` in either example, or use `MiniMaxH3ImagePipeline.from_pretrained(model_root, output_head_type="pdd")`. Leave `num_inference_steps` and `flow_shift` as `None` to use the released schedule. Native-transformer mode reads the heads from `pdd_fused_heads.safetensors` and `pdd_config.json` at the model root; the converted checkpoint reads `pdd_proj_out`. Both full and LoRA training use only the shared single projection.
 
 **VRAM Management Mode Description**:
 
@@ -415,13 +421,13 @@ python examples/minimax_h3_image/predict_t2i.py
 python examples/minimax_h3_image/predict_i2i_edit.py
 ```
 
-Edit the variables at the top according to your needs. For first-time inference, focus on these.
+Set `MODEL_NAME` in the environment for the model path, and edit the other variables at the top according to your needs. For first-time inference, focus on these.
 
 ```python
 # Choose based on GPU VRAM
 GPU_memory_mode = "model_group_offload"
 # Model path
-model_name = "models/Diffusion_Transformer/MiniMax-H3-Image"
+model_name = os.environ.get("MODEL_NAME", "models/Diffusion_Transformer/MiniMax-H3-Image")
 # Full fine-tune weights, e.g. "output_dir_minimax_h3_image/checkpoint-500/transformer"
 transformer_path = None
 # LoRA weights, e.g. "output_dir_minimax_h3_image_lora/checkpoint-500.safetensors"
@@ -432,7 +438,7 @@ prompt = "A red fox trotting through a snowy pine forest, snow crunching underfo
 
 #### LoRA and Output Head
 
-Both scripts default to `output_head_type = "single"` and use the repository's `merge_lora` / `unmerge_lora` functions when `lora_path` is set. Both the kohya and PEFT linear-layer formats exported by this repository are supported. Merging into BF16 base weights can round small LoRA updates, so inference can differ from validation that evaluates the adapter separately. Leave `lora_path = None` for no LoRA; a full-parameter transformer folder goes to `transformer_path`. Editing references are listed in `images` in `predict_i2i_edit.py`. Output defaults to 1024×1024 with a minimum generation area of 2048×2048 (`sample_size`, `min_generation_area`). A LoRA without head metadata only triggers a warning at inference; verify its provenance before using it. Changing the projection does not alter the rest of the backbone, and the 40-step single head is not guaranteed to converge or to beat the official six-step PDD.
+Both scripts default to `output_head_type = "single"` and use the repository's `merge_lora` function before quantization and multi-GPU sharding when `lora_path` is set. Both the kohya and PEFT linear-layer formats exported by this repository are supported. Merging into BF16 base weights can round small LoRA updates, so inference can differ from validation that evaluates the adapter separately. Leave `lora_path = None` for no LoRA; a full-parameter transformer folder goes to `transformer_path`. Editing references are listed in `images` in `predict_i2i_edit.py`. Output defaults to 1024×1024 with a minimum generation area of 2048×2048 (`sample_size`, `min_generation_area`). A LoRA without head metadata only triggers a warning at inference; verify its provenance before using it. Changing the projection does not alter the rest of the backbone, and the 40-step single head is not guaranteed to converge or to beat the official six-step PDD.
 
 ### 4.3 Multi-GPU Parallel Inference
 
