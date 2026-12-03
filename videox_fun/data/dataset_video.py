@@ -34,7 +34,7 @@ except ImportError:
     from .utils import AVVideoReader as VideoReader
 
 from .utils import (VIDEO_READER_TIMEOUT, VideoReader_contextmanager,
-                    get_random_mask, get_video_reader_batch, resize_frame,
+                    get_random_mask, get_video_reader_batch, get_video_sample_rng, resize_frame,
                     sample_clip_start)
 
 
@@ -177,6 +177,8 @@ class VideoDataset(Dataset):
         video_length_drop_end=1.0,
         text_drop_ratio=0.1,
         random_start=True,
+        inpaint_image_start_only=False,
+        video_sample_seed=None,
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
@@ -190,10 +192,16 @@ class VideoDataset(Dataset):
         self.enable_bucket = enable_bucket
         self.enable_inpaint = enable_inpaint
         self.inpaint_mask_fill_value = inpaint_mask_fill_value
+        self.inpaint_image_start_only = inpaint_image_start_only
         self.video_length_drop_start = video_length_drop_start
         self.video_length_drop_end = video_length_drop_end
         self.text_drop_ratio = text_drop_ratio
         self.random_start = random_start
+        self.video_sample_seed = video_sample_seed
+        self.video_sample_epoch = (
+            torch.zeros((), dtype=torch.int64, device="cpu").share_memory_()
+            if video_sample_seed is not None else None
+        )
         
         sample_size = tuple(sample_size) if not isinstance(sample_size, int) else (sample_size, sample_size)
         self.pixel_transforms = transforms.Compose(
@@ -217,7 +225,9 @@ class VideoDataset(Dataset):
 
         with VideoReader_contextmanager(video_dir, num_threads=2) as video_reader:
             # Calculate frame sampling range with length dropout
-            sample_stride = (random.choice(self.sample_stride)
+            video_sample_rng = get_video_sample_rng(self.video_sample_seed, self.video_sample_epoch, self.length, idx)
+            sample_rng = video_sample_rng if video_sample_rng is not None else random
+            sample_stride = (sample_rng.choice(self.sample_stride)
                              if isinstance(self.sample_stride, (tuple, list)) else self.sample_stride)
             min_sample_n_frames = min(
                 self.sample_n_frames, 
@@ -232,7 +242,7 @@ class VideoDataset(Dataset):
             clip_length = min(video_length, (min_sample_n_frames - 1) * sample_stride + 1)
             start_idx = sample_clip_start(
                 video_length, clip_length,
-                drop_start=self.video_length_drop_start, random_start=self.random_start,
+                drop_start=self.video_length_drop_start, random_start=self.random_start, rng=video_sample_rng,
             )
             batch_index = np.linspace(start_idx, start_idx + clip_length - 1, min_sample_n_frames, dtype=int)
 
@@ -278,7 +288,7 @@ class VideoDataset(Dataset):
                 idx = random.randint(0, self.length-1)
 
         if self.enable_inpaint and not self.enable_bucket:
-            mask = get_random_mask(pixel_values.size())
+            mask = get_random_mask(pixel_values.size(), image_start_only=self.inpaint_image_start_only)
             # Fill masked regions with configurable value (default -1.0, some models use 0.0)
             mask_pixel_values = torch.where(mask.bool(), torch.tensor(self.inpaint_mask_fill_value), pixel_values)
             sample["mask_pixel_values"] = mask_pixel_values
@@ -315,6 +325,7 @@ class VideoSpeechDataset(Dataset):
         audio_span_includes_last_frame=False,
         enable_ref2va=False,
         random_start=True,
+        video_sample_seed=None,
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
@@ -337,6 +348,11 @@ class VideoSpeechDataset(Dataset):
         self.video_sample_n_frames = video_sample_n_frames
         # Whether the clip start is drawn randomly (training) or pinned (validation/eval); see `sample_clip_start`.
         self.random_start = random_start
+        self.video_sample_seed = video_sample_seed
+        self.video_sample_epoch = (
+            torch.zeros((), dtype=torch.int64, device="cpu").share_memory_()
+            if video_sample_seed is not None else None
+        )
         # Fewest sampled frames a clip has to yield to be usable. A model whose VAE only encodes certain frame
         # counts (MiniMax-H3 needs `17n + 5`, so at least 5) raises this so that clips which cannot fill one chunk
         # are skipped by `__getitem__`'s retry instead of reaching the collate as a short batch. The default of 1 is
@@ -454,7 +470,8 @@ class VideoSpeechDataset(Dataset):
             # Select the starting frame; pinned when random_start=False so eval clips are reproducible
             frame_span = (actual_n_frames - 1) * frame_step
             start_frame = sample_clip_start(
-                total_frames, int(math.ceil(frame_span)) + 1, random_start=self.random_start
+                total_frames, int(math.ceil(frame_span)) + 1, random_start=self.random_start,
+                rng=get_video_sample_rng(self.video_sample_seed, self.video_sample_epoch, self.length, idx),
             )
             frame_indices = [
                 min(total_frames - 1, int(round(start_frame + index * frame_step)))
@@ -761,6 +778,7 @@ class VideoSpeechControlDataset(Dataset):
         audio_stereo=False,
         audio_span_includes_last_frame=False,
         random_start=True,
+        video_sample_seed=None,
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
@@ -783,6 +801,11 @@ class VideoSpeechControlDataset(Dataset):
         self.video_sample_n_frames = video_sample_n_frames
         # Whether the clip start is drawn randomly (training) or pinned (validation/eval); see `sample_clip_start`.
         self.random_start = random_start
+        self.video_sample_seed = video_sample_seed
+        self.video_sample_epoch = (
+            torch.zeros((), dtype=torch.int64, device="cpu").share_memory_()
+            if video_sample_seed is not None else None
+        )
         # Fewest sampled frames a clip has to yield to be usable; see `VideoSpeechDataset` for the rationale.
         self.min_video_sample_n_frames = max(1, int(min_video_sample_n_frames))
         # Frame rate the sampled clip has to land on; see `VideoSpeechDataset` for the rationale.
@@ -892,7 +915,8 @@ class VideoSpeechControlDataset(Dataset):
             # Select the starting frame; pinned when random_start=False so eval clips are reproducible
             frame_span = (actual_n_frames - 1) * frame_step
             start_frame = sample_clip_start(
-                total_frames, int(math.ceil(frame_span)) + 1, random_start=self.random_start
+                total_frames, int(math.ceil(frame_span)) + 1, random_start=self.random_start,
+                rng=get_video_sample_rng(self.video_sample_seed, self.video_sample_epoch, self.length, idx),
             )
             frame_indices = [
                 min(total_frames - 1, int(round(start_frame + index * frame_step)))
@@ -1160,6 +1184,7 @@ class VideoAnimateDataset(Dataset):
         video_length_drop_end=0.9,
         return_file_name=False,
         random_start=True,
+        video_sample_seed=None,
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
@@ -1197,6 +1222,11 @@ class VideoAnimateDataset(Dataset):
         self.video_length_drop_end = video_length_drop_end
         # Whether the clip start is drawn randomly (training) or pinned (validation/eval); see `sample_clip_start`.
         self.random_start = random_start
+        self.video_sample_seed = video_sample_seed
+        self.video_sample_epoch = (
+            torch.zeros((), dtype=torch.int64, device="cpu").share_memory_()
+            if video_sample_seed is not None else None
+        )
 
         # Video params: resize, center crop, normalize to [-1, 1]
         self.video_sample_stride = video_sample_stride
@@ -1238,6 +1268,7 @@ class VideoAnimateDataset(Dataset):
             start_idx = sample_clip_start(
                 video_length, clip_length,
                 drop_start=self.video_length_drop_start, random_start=self.random_start,
+                rng=get_video_sample_rng(self.video_sample_seed, self.video_sample_epoch, self.length, idx),
             )
             batch_index = np.linspace(start_idx, start_idx + clip_length - 1, min_sample_n_frames, dtype=int)
 
