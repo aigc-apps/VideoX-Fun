@@ -38,7 +38,7 @@ from .lora_utils import (LoadedTaomateH3LoRA, TaomateH3LoRACheckpointError,
                          canonical_taomate_h3_lora_targets,
                          convert_peft_lora_to_kohya_lora,
                          convert_taomate_h3_adapter, create_network,
-                         load_taomate_h3_adapter, merge_lora,
+                         load_lora_safetensors, load_taomate_h3_adapter, merge_lora,
                          official_to_kohya_lora_state_dict, unmerge_lora)
 from .lora_utils_pdd import (PDD_EMA_WEIGHTS_NAME,
                              PDD_LEGACY_LIVE_WEIGHTS_NAME, PDD_WEIGHTS_NAME,
