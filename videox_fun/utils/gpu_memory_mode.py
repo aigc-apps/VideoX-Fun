@@ -19,6 +19,7 @@ scripts, configs and UI dropdowns need no change; a new quantization method is o
 and every script picks it up by writing ``model_cpu_offload_and_<quant>``.
 """
 
+import functools
 import logging
 
 import torch
@@ -211,38 +212,19 @@ def _stream_decoder_layers_pinned(model, layers, device):
         pinned_unload(module)
         return None  # a non-None return would replace the module output
 
+    handles = []
     for layer in layers:
-        layer.register_forward_pre_hook(_onload)
-        layer.register_forward_hook(_offload)
+        handles.append(layer.register_forward_pre_hook(_onload))
+        handles.append(layer.register_forward_hook(_offload))
+    setattr(model, _PINNED_STREAM_STATE, {"layer_hooks": handles, "device": device})
     return len(layers)
 
 
-def _stream_module_parameters(model, device, pinned=False):
-    """Onload a module's own parameters around its forward and offload them again after it.
+_PINNED_STREAM_STATE = "_pinned_stream_state"
 
-    A whole-component onload cannot work for the big conditioners: MiniMax-H3's is 63 GiB
-    (Qwen3-VL, 31.5B parameters in bf16), so even beside a float8 transformer (33 GiB) it is
-    96 GiB on an 80 GiB card. Moving every parameter-owning module on its own keeps the peak
-    at the largest block (~0.8 GiB); the total transferred volume is the same, which is what
-    makes this a placement for a component a request touches once.
 
-    Hooking each module's `forward` also means no input tensor goes through accelerate's
-    `send_to_device`, which trips over the meta-device tensors a `low_cpu_mem_usage`
-    conditioner is built from.
-
-    With `pinned=True` and a recognisable decoder stack the layers instead stream one-way off a
-    pinned host mirror (`_stream_decoder_layers_pinned`): a request then pays no device-to-host
-    leg, only the asynchronous host-to-card copy. An unrecognised layout, or a `pin_memory`
-    failure, keeps the pageable per-module path below.
-    """
-    if pinned:
-        layers = _locate_decoder_layers(model)
-        if layers is not None:
-            try:
-                return _stream_decoder_layers_pinned(model, layers, device)
-            except (RuntimeError, OSError) as exc:
-                print("[text_encoder_offload] pinned layer mirror unavailable (%s); falling back "
-                      "to pageable per-module streaming." % exc)
+def _install_pageable_streaming(model, device):
+    """Per-module onload/offload around each forward; used when the pinned mirror is unavailable."""
 
     def _onload(module, args):
         module.to(device)
@@ -261,6 +243,150 @@ def _stream_module_parameters(model, device, pinned=False):
         module.register_forward_hook(_offload)
         streamed += 1
     return streamed
+
+
+def _pageable_module_cpu(module):
+    """Move a module's tensors to ordinary CPU memory, dropping pinned host mirrors.
+
+    `Module.to("cpu")` keeps a pinned tensor's storage as-is, and a pageable retry must
+    not keep copying from (or to) the pinned mirror the driver rejected, so the storage
+    is rebuilt pageably here and the now-unused mirrors are released.
+    """
+    from ..dist.fsdp import _PINNED_HOST_ATTR
+
+    def _pageable(value):
+        if value.device.type != "cpu":
+            return value.to("cpu")
+        if value.is_pinned():
+            copy = torch.empty(value.shape, dtype=value.dtype, device="cpu")
+            copy.copy_(value)
+            return copy
+        return value
+
+    for param in module.parameters():
+        param.data = _pageable(param.data)
+    for buf in module.buffers():
+        buf.data = _pageable(buf.data)
+    for submodule in module.modules():
+        if getattr(submodule, _PINNED_HOST_ATTR, None) is not None:
+            delattr(submodule, _PINNED_HOST_ATTR)
+
+
+def _guard_pinned_streaming(model, device):
+    """Rebuild the encode pageably if the pinned mirror trips a CUDA driver error.
+
+    On some hosts the first kernel reading an uploaded layer fails with ``CUDA driver
+    error: invalid argument`` while the weights themselves are fine. The one-shot encode
+    is then replayed with the pageable per-module hooks, so the pinned mirror stays the
+    default for callers and the fallback needs no option.
+    """
+    state = getattr(model, _PINNED_STREAM_STATE, None)
+    if state is None:
+        return
+    original_forward = model.forward
+
+    def _forward_with_fallback(*args, **kwargs):
+        try:
+            return original_forward(*args, **kwargs)
+        except RuntimeError as exc:
+            if "invalid argument" not in str(exc).lower():
+                raise
+            print("[text_encoder_offload] pinned layer mirror failed during the encode (%s); "
+                  "falling back to pageable per-module streaming." % exc)
+            for handle in state["layer_hooks"]:
+                handle.remove()
+            model.forward = original_forward
+            _pageable_module_cpu(model)
+            _install_pageable_streaming(model, state["device"])
+            return original_forward(*args, **kwargs)
+
+    model.forward = _forward_with_fallback
+
+
+def _guard_pinned_offload(pipeline, device, names):
+    """Retry a decode whose pinned component offload tripped a CUDA driver error, pageably.
+
+    The VAE side mirrors the conditioner fallback: when the driver rejects a pinned
+    upload during decode, the component's one-way hook is replaced by accelerate's
+    two-way offload over pageable host storage, and the decode is retried once.
+    """
+    from accelerate import cpu_offload_with_hook
+    from accelerate.hooks import remove_hook_from_module
+
+    from ..dist.fsdp import PinnedCpuOffload
+
+    components = [(name, getattr(pipeline, name, None)) for name in names]
+    pinned = [(name, component) for name, component in components
+              if isinstance(component, torch.nn.Module)
+              and isinstance(getattr(component, "_hf_hook", None), PinnedCpuOffload)]
+    methods = [name for name in ("decode_latents", "decode_audio_latents")
+               if callable(getattr(pipeline, name, None))]
+    if not pinned or not methods:
+        return
+    state = {"active": True}
+
+    def _swap():
+        for name, component in pinned:
+            hook = getattr(component, "_hf_hook", None)
+            if not isinstance(hook, PinnedCpuOffload):
+                continue
+            prev = getattr(hook, "prev_module_hook", None)
+            remove_hook_from_module(component, recurse=False)
+            _pageable_module_cpu(component)
+            cpu_offload_with_hook(component, device, prev_module_hook=prev)
+            print("[text_encoder_offload] pinned offload of '%s' failed during decode; "
+                  "re-attached as pageable." % name)
+
+    def _wrap(original):
+        def _decode_with_fallback(*args, **kwargs):
+            try:
+                return original(*args, **kwargs)
+            except RuntimeError as exc:
+                if not state["active"] or "invalid argument" not in str(exc).lower():
+                    raise
+                state["active"] = False
+                print("[text_encoder_offload] pinned component offload failed during decode (%s); "
+                      "falling back to pageable offload." % exc)
+                _swap()
+                return original(*args, **kwargs)
+        return _decode_with_fallback
+
+    for method in methods:
+        setattr(pipeline, method, _wrap(getattr(pipeline, method)))
+
+
+def _stream_module_parameters(model, device, pinned=False):
+    """Onload a module's own parameters around its forward and offload them again after it.
+
+    A whole-component onload cannot work for the big conditioners: MiniMax-H3's is 63 GiB
+    (Qwen3-VL, 31.5B parameters in bf16), so even beside a float8 transformer (33 GiB) it is
+    96 GiB on an 80 GiB card. Moving every parameter-owning module on its own keeps the peak
+    at the largest block (~0.8 GiB); the total transferred volume is the same, which is what
+    makes this a placement for a component a request touches once.
+
+    Hooking each module's `forward` also means no input tensor goes through accelerate's
+    `send_to_device`, which trips over the meta-device tensors a `low_cpu_mem_usage`
+    conditioner is built from.
+
+    With `pinned=True` and a recognisable decoder stack the layers instead stream one-way off a
+    pinned host mirror (`_stream_decoder_layers_pinned`): a request then pays no device-to-host
+    leg, only the asynchronous host-to-card copy. An unrecognised layout, or a `pin_memory`
+    failure, keeps the pageable per-module path below; a driver error during the encode
+    retries that encode once through `_guard_pinned_streaming`.
+    """
+    if pinned:
+        layers = _locate_decoder_layers(model)
+        if layers is not None:
+            try:
+                streamed = _stream_decoder_layers_pinned(model, layers, device)
+            except (RuntimeError, OSError) as exc:
+                print("[text_encoder_offload] pinned layer mirror unavailable (%s); falling back "
+                      "to pageable per-module streaming." % exc)
+            else:
+                _guard_pinned_streaming(model, device)
+                return streamed
+
+    return _install_pageable_streaming(model, device)
 
 
 def _place_without_text_encoder(pipeline, device, offload_names=None, offload_pinned=True):
@@ -342,6 +468,171 @@ def _place_without_text_encoder(pipeline, device, offload_names=None, offload_pi
         offload_components_cpu(pipeline, device, deferred_offload, pinned=offload_pinned)
         print("GPU_memory_mode 'text_encoder_offload': CPU-offloaded %s (pinned=%s); the "
               "transformer stays resident on %s." % (deferred_offload, offload_pinned, device))
+        _guard_pinned_offload(pipeline, device, deferred_offload)
+
+
+def _place_sequential_load(pipeline, device, offload_names=None, offload_pinned=True,
+                           label="text_encoder_offload"):
+    """Alternate the conditioner and the transformer on the card instead of streaming the conditioner.
+
+    This is the unsharded implementation behind ``text_encoder_offload``. Streaming pays
+    many small serialized transfers for its single encode pass -- on MiniMax-H3 ~20 s
+    against a ~2.6 s bulk load of the whole 63 GiB conditioner. Here both sides keep a
+    pinned host mirror (built once) and swap whole components instead: the encode pass
+    drops the transformer, bulk-loads the conditioner, encodes, repoints the conditioner
+    back at its mirror (no device-to-host copy), and bulk-loads the transformer for the
+    denoising loop. The decode pass drops the transformer first, so the peak footprint is
+    the largest single stage instead of denoise plus decode. The per-request price is one
+    conditioner load plus one transformer load; nothing streams layer by layer.
+
+    Returns False with the pipeline untouched when a pinned mirror cannot be built (a
+    restricted ``ulimit -l``); the caller then falls back to the streaming implementation,
+    which only needs one mirror and stays correct on such hosts.
+    """
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from ..dist.fsdp import (_PINNED_HOST_ATTR, build_pinned_mirror, offload_components_cpu,
+                             pinned_load, pinned_unload)
+
+    offload_set = ("vae",) if offload_names is None else tuple(offload_names)
+
+    conditioners = []
+    transformers = []
+    resident = []
+    deferred_offload = []
+    for name, component in pipeline.components.items():
+        if not isinstance(component, torch.nn.Module):
+            continue
+        if name.startswith(TEXT_ENCODER_PREFIX) or name == "transformer" or name.startswith("transformer_"):
+            if _is_fsdp_wrapped(component):
+                raise ValueError(
+                    "GPU_memory_mode '%s' cannot swap '%s': it is FSDP-sharded, "
+                    "and the swap repoints whole-module storage that FSDP owns. Use "
+                    "'text_encoder_offload' for sharded components." % (label, name))
+            if name.startswith(TEXT_ENCODER_PREFIX):
+                conditioners.append((name, component))
+            else:
+                transformers.append((name, component))
+            continue
+        if isinstance(component, FSDP):
+            continue
+        if name in offload_set:
+            deferred_offload.append(name)
+            continue
+        resident.append(component)
+
+    if not conditioners or not transformers:
+        return False
+
+    for name, module in conditioners + transformers:
+        try:
+            build_pinned_mirror(module)
+        except (RuntimeError, OSError) as exc:
+            for _, built in conditioners + transformers:
+                if getattr(built, _PINNED_HOST_ATTR, None) is not None:
+                    delattr(built, _PINNED_HOST_ATTR)
+            print(
+                "GPU_memory_mode '%s': '%s' pinned mirror unavailable (%s); "
+                "falling back to the streaming implementation." % (label, name, exc))
+            return False
+
+    for component in resident:
+        component.to(device)
+
+    if deferred_offload:
+        offload_components_cpu(pipeline, device, deferred_offload, pinned=offload_pinned)
+
+    loaded = {"text": set(), "transformer": set()}
+
+    def _swap_in(name, module, kind):
+        if name in loaded[kind]:
+            return
+        torch.cuda.synchronize(device)
+        pinned_load(module, device)
+        torch.cuda.synchronize(device)
+        loaded[kind].add(name)
+
+    def _swap_out(name, module, kind):
+        if name not in loaded[kind]:
+            return
+        pinned_unload(module)
+        torch.cuda.synchronize(device)
+        loaded[kind].discard(name)
+
+    original_encode_prompt = pipeline.encode_prompt
+
+    @functools.wraps(original_encode_prompt)
+    def encode_prompt(*args, **kwargs):
+        for name, module in transformers:
+            _swap_out(name, module, "transformer")
+        for name, module in conditioners:
+            _swap_in(name, module, "text")
+        ok = False
+        try:
+            result = original_encode_prompt(*args, **kwargs)
+            ok = True
+            return result
+        finally:
+            for name, module in conditioners:
+                _swap_out(name, module, "text")
+            # On a failed encode the transformer stays off: reloading 60+ GiB over the
+            # failed allocation would replace the original error with a second OOM.
+            if ok:
+                for name, module in transformers:
+                    _swap_in(name, module, "transformer")
+
+    pipeline.encode_prompt = encode_prompt
+
+    original_decode = getattr(pipeline, "decode_latents", None)
+    if original_decode is not None:
+        @functools.wraps(original_decode)
+        def decode_latents(*args, **kwargs):
+            for name, module in transformers:
+                _swap_out(name, module, "transformer")
+            return original_decode(*args, **kwargs)
+
+        pipeline.decode_latents = decode_latents
+
+    if deferred_offload:
+        _guard_pinned_offload(pipeline, device, deferred_offload)
+    print(
+        "GPU_memory_mode '%s': conditioners %s and transformers %s alternate "
+        "on %s around the encode pass; the transformer is dropped before "
+        "decode and reloaded after the next encode."
+        % (label, [name for name, _ in conditioners], [name for name, _ in transformers],
+           device))
+    return True
+
+
+def _swap_capable(pipeline):
+    """True when the pipeline's components are unsharded and the phase hooks exist."""
+    found = False
+    for name, component in pipeline.components.items():
+        if not isinstance(component, torch.nn.Module):
+            continue
+        if name.startswith(TEXT_ENCODER_PREFIX) or name == "transformer" or name.startswith("transformer_"):
+            if _is_fsdp_wrapped(component):
+                return False
+            found = True
+    return (found and callable(getattr(pipeline, "encode_prompt", None))
+            and callable(getattr(pipeline, "decode_latents", None)))
+
+
+def _place_text_encoder_offload(pipeline, device, offload_names=None, offload_pinned=True):
+    """`text_encoder_offload`: whole-component swaps when possible, streaming otherwise.
+
+    Unsharded pipelines (the SP1 / single-replica case) get the sequential swap, which
+    bulk-loads the conditioner once instead of streaming it layer by layer and drops the
+    transformer before decode. FSDP-sharded components -- and pipelines without the
+    `encode_prompt` / `decode_latents` phase hooks the swap needs, or hosts where the
+    pinned mirrors cannot be built -- keep the streaming implementation unchanged.
+    """
+    if _swap_capable(pipeline):
+        if _place_sequential_load(pipeline, device, offload_names, offload_pinned):
+            pipeline._vxf_offload_impl = "sequential"
+            return
+    _place_without_text_encoder(pipeline, device, offload_names, offload_pinned)
+    pipeline._vxf_offload_impl = "streaming"
 
 
 def _is_fsdp_wrapped(component):
@@ -602,7 +893,7 @@ def apply_gpu_memory_mode(pipeline, mode, device, weight_dtype=None, *,
     elif base == "model_cpu_offload":
         pipeline.enable_model_cpu_offload(device=device)
     elif base == "text_encoder_offload":
-        _place_without_text_encoder(pipeline, device, sharded_offload, sharded_offload_pinned)
+        _place_text_encoder_offload(pipeline, device, sharded_offload, sharded_offload_pinned)
     elif base == "model_full_load":
         _place_full_load(pipeline, device, sharded_offload, sharded_offload_pinned)
     elif strict:
