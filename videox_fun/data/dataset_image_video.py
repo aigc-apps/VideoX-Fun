@@ -29,7 +29,7 @@ except ImportError:
 
 from .utils import (VIDEO_READER_TIMEOUT, VideoReader_contextmanager,
                     get_random_mask, get_video_reader_batch, get_video_sample_rng, padding_image,
-                    process_pose_file, process_pose_params, resize_frame,
+                    process_pose_file, resize_frame,
                     resize_image_with_target_area, sample_clip_start)
 
 
@@ -588,14 +588,6 @@ class ImageVideoControlDataset(Dataset):
                 transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
             ]
         )
-        if self.enable_camera_info:
-            # Camera info only needs resize and crop, no normalization
-            self.video_transforms_camera = transforms.Compose(
-                [
-                    transforms.Resize(min(self.video_sample_size)),
-                    transforms.CenterCrop(self.video_sample_size)
-                ]
-            )
 
         # Image params: resize, center crop, normalize to [-1, 1]
         self.image_sample_size  = tuple(image_sample_size) if not isinstance(image_sample_size, int) else (image_sample_size, image_sample_size)
@@ -688,7 +680,9 @@ class ImageVideoControlDataset(Dataset):
                 control_video_path = None
             
             if self.enable_camera_info:
-                # Camera parameters from txt file
+                # Camera parameters from txt file. Keep the selected raw pose params in both
+                # bucket modes: the training collate turns them into plucker embeddings via
+                # process_pose_params at the target resolution.
                 if control_video_path is not None and control_video_path.lower().endswith('.txt'):
                     control_camera_values = process_pose_file(
                         control_video_path, width=self.video_sample_size[1], height=self.video_sample_size[0], return_poses=True
@@ -698,17 +692,9 @@ class ImageVideoControlDataset(Dataset):
                         control_camera_values, size=(video_frame_count, control_camera_values.size(3)), mode='bilinear', align_corners=True
                     )[0][0]
                     control_camera_values = np.array([control_camera_values[index] for index in batch_index])
-                    if not self.enable_bucket:
-                        control_pixel_values = torch.zeros_like(pixel_values)
-                        control_camera_values = process_pose_params(
-                            control_camera_values, width=self.video_sample_size[1], height=self.video_sample_size[0]
-                        ).permute(0, 3, 1, 2).contiguous()
-                        control_camera_values = self.video_transforms_camera(control_camera_values)
-                    else:
-                        control_pixel_values = np.zeros_like(pixel_values)
                 else:
-                    control_pixel_values = torch.zeros_like(pixel_values) if not self.enable_bucket else np.zeros_like(pixel_values)
                     control_camera_values = None
+                control_pixel_values = torch.zeros_like(pixel_values) if not self.enable_bucket else np.zeros_like(pixel_values)
             else:
                 # Load control video (Canny/Depth/Pose)
                 if control_video_path is not None:
