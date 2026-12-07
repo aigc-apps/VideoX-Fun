@@ -542,6 +542,17 @@ def _place_sequential_load(pipeline, device, offload_names=None, offload_pinned=
     if deferred_offload:
         offload_components_cpu(pipeline, device, deferred_offload, pinned=offload_pinned)
 
+    def _park_offloaded():
+        # A one-hook chain never re-fires after the last decode, so the VAE would stay
+        # on the card (~10 GiB fp32) into the next repeat, where the transformer reload
+        # stacks on top of it and overflows an 80 GiB card at the first denoise step.
+        for name in deferred_offload:
+            module = getattr(pipeline, name, None)
+            hook = getattr(module, "_hf_hook", None) if module is not None else None
+            if hook is not None and hasattr(hook, "init_hook"):
+                hook.init_hook(module)
+        torch.cuda.empty_cache()
+
     loaded = {"text": set(), "transformer": set()}
 
     def _swap_in(name, module, kind):
@@ -589,9 +600,23 @@ def _place_sequential_load(pipeline, device, offload_names=None, offload_pinned=
         def decode_latents(*args, **kwargs):
             for name, module in transformers:
                 _swap_out(name, module, "transformer")
-            return original_decode(*args, **kwargs)
+            try:
+                return original_decode(*args, **kwargs)
+            finally:
+                _park_offloaded()
 
         pipeline.decode_latents = decode_latents
+
+    original_decode_audio = getattr(pipeline, "decode_audio_latents", None)
+    if original_decode_audio is not None:
+        @functools.wraps(original_decode_audio)
+        def decode_audio_latents(*args, **kwargs):
+            try:
+                return original_decode_audio(*args, **kwargs)
+            finally:
+                _park_offloaded()
+
+        pipeline.decode_audio_latents = decode_audio_latents
 
     if deferred_offload:
         _guard_pinned_offload(pipeline, device, deferred_offload)
