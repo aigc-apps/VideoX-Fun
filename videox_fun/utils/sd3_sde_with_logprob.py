@@ -1,114 +1,67 @@
-# Copied from https://github.com/kvablack/ddpo-pytorch/blob/main/ddpo_pytorch/diffusers_patch/ddim_with_logprob.py
-# We adapt it from flow to flow matching.
-
+# Adapted from ddpo-pytorch's ddim_with_logprob and Flow-GRPO.
 import math
-from typing import Optional, Union
 
 import torch
-from diffusers.schedulers.scheduling_flow_match_euler_discrete import \
-    FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
 
 
+def mean_over_action(value, mask):
+    if mask is None:
+        return value.flatten(1).mean(1)
+    active = (mask != 0).expand_as(value)
+    return (value * active).flatten(1).sum(1) / active.flatten(1).sum(1).clamp_min(1)
+
+
 def sde_step_with_logprob(
-    self: FlowMatchEulerDiscreteScheduler,
-    model_output: torch.FloatTensor,
-    timestep: Union[float, torch.FloatTensor],
-    sample: torch.FloatTensor,
-    noise_level: float = 0.7,
-    prev_sample: Optional[torch.FloatTensor] = None,
-    generator: Optional[torch.Generator] = None,
-    sde_type: Optional[str] = 'sde',
-    return_sqrt_dt: Optional[bool] = False,
-    use_ref_std_dev: Optional[bool] = False,
-    diffusion_clip: Optional[bool] = False,
-    diffusion_clip_value: Optional[float] = 0.45,
+    self, model_output, timestep, sample, noise_level=0.7, prev_sample=None, generator=None,
+    sde_type="sde", return_sqrt_dt=False, use_ref_std_dev=False,
+    diffusion_clip=False, diffusion_clip_value=0.45, action_mask=None,
 ):
-    """
-    Predict the sample from the previous timestep by reversing the SDE. This function propagates the flow
-    process from the learned model outputs (most often the predicted velocity).
+    """Sample a flow transition and return its log probability."""
+    model_output, sample = model_output.float(), sample.float()
+    ts = torch.as_tensor(timestep, device=self.timesteps.device).reshape(-1)
+    indices = torch.stack([torch.as_tensor(self.index_for_timestep(t), device=ts.device) for t in ts])
+    sigmas = self.sigmas.to(sample.device)
+    indices = indices.to(sample.device)
+    shape = (-1,) + (1,) * (sample.ndim - 1)
+    sigma = sigmas[indices].view(shape)
+    sigma_next = sigmas[indices + 1].view(shape)
+    dt = sigma_next - sigma
+    sqrt_dt = (-dt).clamp_min(0).sqrt()
 
-    Args:
-        model_output (`torch.FloatTensor`):
-            The direct output from learned flow model.
-        timestep (`float`):
-            The current discrete timestep in the diffusion chain.
-        sample (`torch.FloatTensor`):
-            A current instance of a sample created by the diffusion process.
-        generator (`torch.Generator`, *optional*):
-            A random number generator.
-    """
-    # bf16 can overflow here when compute prev_sample_mean, we must convert all variable to fp32
-    model_output=model_output.float()
-    sample=sample.float()
-    if prev_sample is not None:
-        prev_sample=prev_sample.float()
-
-    step_index = [self.index_for_timestep(t) for t in timestep]
-    prev_step_index = [step+1 for step in step_index]
-    self.sigmas = self.sigmas.to(sample.device)
-    sigma = self.sigmas[step_index].view(-1, *([1] * (len(sample.shape) - 1)))
-    sigma_prev = self.sigmas[prev_step_index].view(-1, *([1] * (len(sample.shape) - 1)))
-    sigma_max = self.sigmas[1].item()
-    dt = sigma_prev - sigma
-
-    if sde_type == 'sde':
+    if sde_type == "sde":
         if use_ref_std_dev:
-            # Reference (flow_grpo): linear interpolation between sigma_min and sigma_max
-            sigma_min = self.sigmas[-1].item()
-            std_dev_t = sigma_min + (sigma_max - sigma_min) * sigma
+            diffusion = sigmas[-1] + (sigmas[1] - sigmas[-1]) * sigma
         else:
-            std_dev_t = torch.sqrt(sigma / (1 - torch.where(sigma == 1, sigma_max, sigma)))*noise_level
-
+            denominator = 1 - torch.where(sigma == 1, sigmas[1], sigma)
+            diffusion = noise_level * (sigma / denominator.clamp_min(1e-12)).sqrt()
         if diffusion_clip:
-            # Truncated noise schedule (GenRL / flow_grpo, arXiv:2510.22200). Cap the
-            # per-step transition noise std (std_dev_t * sqrt(-dt)) at diffusion_clip_value
-            # by lowering std_dev_t. Applied before std_dev_t feeds both prev_sample_mean
-            # and the log_prob denominator, so the drift and the Gaussian std stay
-            # consistent. sqrt_dt (returned) is left unchanged; the effective transition
-            # std is std_dev_t * sqrt_dt <= diffusion_clip_value.
-            max_std_dev_t = diffusion_clip_value / torch.sqrt(-1 * dt)
-            std_dev_t = torch.minimum(std_dev_t, max_std_dev_t)
+            diffusion = diffusion.minimum(diffusion_clip_value / sqrt_dt.clamp_min(1e-12))
+        drift = 0.5 * diffusion.square() / sigma.clamp_min(1e-12)
+        prev_sample_mean = sample + dt * (model_output + drift * (sample + (1 - sigma) * model_output))
+        std = diffusion * sqrt_dt
+    elif sde_type == "cps":
+        std = sigma_next * math.sin(noise_level * math.pi / 2)
+        clean = sample - sigma * model_output
+        estimated_noise = sample + (1 - sigma) * model_output
+        prev_sample_mean = (1 - sigma_next) * clean + (sigma_next.square() - std.square()).clamp_min(0).sqrt() * estimated_noise
+        diffusion = std
+    else:
+        raise ValueError(f"Unknown flow sampler {sde_type!r}")
 
-        # our sde
-        prev_sample_mean = sample*(1+std_dev_t**2/(2*sigma)*dt)+model_output*(1+std_dev_t**2*(1-sigma)/(2*sigma))*dt
+    if prev_sample is None:
+        noise = randn_tensor(prev_sample_mean.shape, generator=generator, device=prev_sample_mean.device, dtype=prev_sample_mean.dtype)
+        prev_sample = prev_sample_mean + std * noise
+    else:
+        prev_sample = prev_sample.float()
 
-        if prev_sample is None:
-            variance_noise = randn_tensor(
-                model_output.shape,
-                generator=generator,
-                device=model_output.device,
-                dtype=model_output.dtype,
-            )
-            prev_sample = prev_sample_mean + std_dev_t * torch.sqrt(-1*dt) * variance_noise
-
-        log_prob = (
-            -((prev_sample.detach() - prev_sample_mean) ** 2) / (2 * ((std_dev_t * torch.sqrt(-1*dt))**2))
-            - torch.log(std_dev_t * torch.sqrt(-1*dt))
-            - torch.log(torch.sqrt(2 * torch.as_tensor(math.pi)))
-        )
-    
-    elif sde_type == 'cps':
-        std_dev_t = sigma_prev  * math.sin(noise_level * math.pi / 2) # sigma_t in paper
-        pred_original_sample = sample - sigma * model_output # predicted x_0 in paper
-        noise_estimate = sample + model_output * (1 - sigma) # predicted x_1 in paper
-        prev_sample_mean = pred_original_sample * (1 - sigma_prev) + noise_estimate * torch.sqrt(sigma_prev**2 - std_dev_t**2)
-
-        if prev_sample is None:
-            variance_noise = randn_tensor(
-                model_output.shape,
-                generator=generator,
-                device=model_output.device,
-                dtype=model_output.dtype,
-            )
-            prev_sample = prev_sample_mean + std_dev_t * variance_noise
-
-        # remove all constants
-        log_prob = -((prev_sample.detach() - prev_sample_mean) ** 2)
-
-    # mean along all but batch dimension
-    log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
-    
-    if return_sqrt_dt:
-        return prev_sample, log_prob, prev_sample_mean, std_dev_t, torch.sqrt(-1*dt)
-    return prev_sample, log_prob, prev_sample_mean, std_dev_t
+    if sde_type == "cps":
+        log_prob = mean_over_action(-(prev_sample.detach() - prev_sample_mean).square(), action_mask)
+    else:
+        active = std > 0
+        scale = torch.where(active, std, 1.0)
+        residual = (prev_sample.detach().float() - prev_sample_mean) / scale
+        value = -0.5 * residual.square() - scale.log() - 0.5 * math.log(2 * math.pi)
+        log_prob = mean_over_action(torch.where(active, value, 0.0), action_mask)
+    result = (prev_sample, log_prob, prev_sample_mean, diffusion)
+    return (*result, sqrt_dt) if return_sqrt_dt else result

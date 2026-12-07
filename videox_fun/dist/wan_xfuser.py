@@ -484,7 +484,8 @@ def usp_attn_self_forcing_forward(
     current_start=0,
     cache_start=None,
     dtype=torch.bfloat16,
-    t=0
+    t=0,
+    forcing_kv_state=None
 ):
     """
     USP attention forward for Self-Forcing with KV cache support.
@@ -529,6 +530,40 @@ def usp_attn_self_forcing_forward(
     sink_tokens = self.sink_size * frame_seqlen
     kv_cache_size = kv_cache["k"].shape[1]
     num_new_tokens = roped_query_full.shape[1]
+    is_appending = current_end > kv_cache["global_end_index"].item()
+
+    if self.forcing_kv_enable and self.forcing_kv_static_heads is not None:
+        raise ValueError("Forcing-KV is not supported with sequence-parallel attention.")
+
+    use_relative_sink = bool(kv_cache.get("use_relative_sink", False))
+    persistent_sink_raw_k = kv_cache.get("persistent_sink_raw_k")
+    persistent_sink_v = kv_cache.get("persistent_sink_v")
+    persistent_sink_num_frames = int(kv_cache.get("persistent_sink_num_frames", 0) or 0)
+    persistent_sink_tokens = persistent_sink_v.shape[1] if persistent_sink_v is not None else 0
+    use_persistent_sink = (
+        use_relative_sink
+        and persistent_sink_raw_k is not None
+        and persistent_sink_v is not None
+        and persistent_sink_num_frames > 0
+        and current_start_frame >= persistent_sink_num_frames
+    )
+    capture_sink_k = kv_cache.get("captured_sink_raw_k")
+    if (
+        use_relative_sink
+        and kv_cache.get("capture_sink_raw", False)
+        and (current_start == 0 or kv_cache.get("capture_sink_raw_any_start", False))
+        and sink_tokens > 0
+        and k_full.shape[1] >= sink_tokens
+        and (capture_sink_k is None or kv_cache.get("capture_sink_into_slots", False))
+    ):
+        if capture_sink_k is None:
+            kv_cache["captured_sink_raw_k"] = k_full[:, :sink_tokens].detach().clone()
+            kv_cache["captured_sink_v"] = v_full[:, :sink_tokens].detach().clone()
+            kv_cache["captured_sink_num_frames"] = int(self.sink_size)
+        else:
+            capture_sink_k.copy_(k_full[:, :sink_tokens].detach())
+            kv_cache["captured_sink_v"].copy_(v_full[:, :sink_tokens].detach())
+            kv_cache["captured_sink_num_frames"].fill_(self.sink_size)
     
     # Step 3: KV cache update logic with full keys
     if self.local_attn_size != -1 and (current_end > kv_cache["global_end_index"].item()) and \
@@ -566,8 +601,38 @@ def usp_attn_self_forcing_forward(
     else:
         max_attention_size = self.local_attn_size * frame_seqlen
 
-    kv_k_full = kv_cache["k"][:, max(0, local_end_index - max_attention_size):local_end_index]
-    kv_v_full = kv_cache["v"][:, max(0, local_end_index - max_attention_size):local_end_index]
+    if use_persistent_sink:
+        local_budget = max_attention_size - persistent_sink_tokens
+        if local_budget > 0:
+            local_start_for_window = max(sink_tokens, local_end_index - local_budget)
+        else:
+            local_start_for_window = local_end_index
+        history_token_count = max(0, local_start_index - local_start_for_window)
+        working_cache_frame_length = history_token_count // frame_seqlen
+        sink_start_frame = max(0, current_start_frame - working_cache_frame_length - persistent_sink_num_frames)
+        inplace_sink = (
+            kv_cache.get("relative_sink_inplace", False)
+            and not torch.is_grad_enabled()
+            and persistent_sink_tokens == sink_tokens
+            and local_start_for_window == sink_tokens
+        )
+        if not inplace_sink or is_appending:
+            sink_grid_sizes = grid_sizes.clone()
+            sink_grid_sizes[:, 0] = persistent_sink_num_frames
+            sink_k = causal_rope_apply(
+                persistent_sink_raw_k, sink_grid_sizes, freqs, start_frame=sink_start_frame
+            ).type_as(v_full)
+        if inplace_sink:
+            if is_appending:
+                kv_cache["k"][:, :sink_tokens].copy_(sink_k)
+            kv_k_full = kv_cache["k"][:, :local_end_index]
+            kv_v_full = kv_cache["v"][:, :local_end_index]
+        else:
+            kv_k_full = torch.cat([sink_k, kv_cache["k"][:, local_start_for_window:local_end_index]], dim=1)
+            kv_v_full = torch.cat([persistent_sink_v.type_as(v_full), kv_cache["v"][:, local_start_for_window:local_end_index]], dim=1)
+    else:
+        kv_k_full = kv_cache["k"][:, max(0, local_end_index - max_attention_size):local_end_index]
+        kv_v_full = kv_cache["v"][:, max(0, local_end_index - max_attention_size):local_end_index]
 
     # Pad KV window seq dim to multiple of sp_size for even chunk under SP.
     # Padded zeros yield zero K/V contribution; softmax normalization impact

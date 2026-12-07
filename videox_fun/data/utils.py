@@ -83,7 +83,15 @@ class _AVBatchFrames:
         return np.stack(self._frames)
 
 
-def sample_clip_start(video_length, clip_length, drop_start=0.0, random_start=True):
+def get_video_sample_rng(seed, epoch, dataset_length, idx):
+    """Return a video RNG keyed by seed, epoch and index, or None for the worker RNG."""
+    if seed is None:
+        return None
+    epoch = int(epoch) if epoch is not None else 0
+    return random.Random(int(seed) + epoch * dataset_length + int(idx))
+
+
+def sample_clip_start(video_length, clip_length, drop_start=0.0, random_start=True, rng=None):
     """Pick the first frame index of a contiguous clip.
 
     `video_length` is the usable tail boundary (already scaled by `video_length_drop_end`) and
@@ -100,7 +108,7 @@ def sample_clip_start(video_length, clip_length, drop_start=0.0, random_start=Tr
     last_valid_start = max(video_length - clip_length, 0)
     start_idx = min(int(drop_start * video_length), last_valid_start)
     if random_start and last_valid_start > start_idx:
-        start_idx = random.randint(start_idx, last_valid_start)
+        start_idx = (random if rng is None else rng).randint(start_idx, last_valid_start)
     return start_idx
 
 

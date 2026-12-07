@@ -281,6 +281,41 @@ class CasualWanSelfAttention(nn.Module):
             kv_cache_size = kv_cache["k"].shape[1]
             num_new_tokens = roped_query.shape[1]
 
+            use_relative_sink = bool(kv_cache.get("use_relative_sink", False))
+            persistent_sink_raw_k = kv_cache.get("persistent_sink_raw_k")
+            persistent_sink_v = kv_cache.get("persistent_sink_v")
+            persistent_sink_num_frames = int(kv_cache.get("persistent_sink_num_frames", 0) or 0)
+            persistent_sink_tokens = (
+                persistent_sink_v.shape[1]
+                if persistent_sink_v is not None and persistent_sink_v.ndim >= 2 else 0
+            )
+            use_persistent_sink = (
+                use_relative_sink
+                and persistent_sink_raw_k is not None
+                and persistent_sink_v is not None
+                and persistent_sink_num_frames > 0
+                and current_start_frame >= persistent_sink_num_frames
+            )
+            capture_sink_k = kv_cache.get("captured_sink_raw_k")
+            if (
+                use_relative_sink
+                and kv_cache.get("capture_sink_raw", False)
+                and (current_start == 0 or kv_cache.get("capture_sink_raw_any_start", False))
+                and sink_tokens > 0
+                and k.shape[1] >= sink_tokens
+                and (capture_sink_k is None or kv_cache.get("capture_sink_into_slots", False))
+            ):
+                if capture_sink_k is None:
+                    kv_cache["captured_sink_raw_k"] = k[:, :sink_tokens].detach().clone()
+                    kv_cache["captured_sink_v"] = v[:, :sink_tokens].detach().clone()
+                    kv_cache["captured_sink_num_frames"] = int(self.sink_size)
+                else:
+                    # FSDP rebuilds forward containers and drops newly assigned
+                    # cache entries; pre-allocated slots are written in place.
+                    capture_sink_k.copy_(k[:, :sink_tokens].detach())
+                    kv_cache["captured_sink_v"].copy_(v[:, :sink_tokens].detach())
+                    kv_cache["captured_sink_num_frames"].fill_(self.sink_size)
+
             # Forcing-KV: per-cache compression state, lazily created on first
             # use. Before the switch step (ar_start) every layer attends over
             # [sink + recent history + current chunk]; after the switch, layer 0
@@ -339,6 +374,8 @@ class CasualWanSelfAttention(nn.Module):
                 max_attention_size = local_end_index
             else:
                 max_attention_size = self.local_attn_size * frame_seqlen
+            if forcing_kv_active and use_relative_sink:
+                raise ValueError("Forcing-KV and OPSD relative sink cannot be enabled together.")
             window_start = max(0, local_end_index - max_attention_size)
             if forcing_kv_active:
                 x = self._forcing_kv_grouped_attention(
@@ -348,6 +385,50 @@ class CasualWanSelfAttention(nn.Module):
                     self._forcing_kv_dynamic_update(
                         kv_cache, fkv, local_start_index, local_end_index,
                         frame_seqlen, forcing_kv_state=forcing_kv_state)
+            elif use_persistent_sink:
+                local_budget = max_attention_size - persistent_sink_tokens
+                if local_budget > 0:
+                    local_start_for_window = max(sink_tokens, local_end_index - local_budget)
+                else:
+                    local_start_for_window = local_end_index
+                history_token_count = max(0, local_start_index - local_start_for_window)
+                working_cache_frame_length = history_token_count // frame_seqlen
+                sink_start_frame = max(
+                    0,
+                    current_start_frame - working_cache_frame_length - persistent_sink_num_frames,
+                )
+                inplace_sink = (
+                    kv_cache.get("relative_sink_inplace", False)
+                    and not torch.is_grad_enabled()
+                    and persistent_sink_tokens == sink_tokens
+                    and local_start_for_window == sink_tokens
+                )
+                if not inplace_sink or is_appending:
+                    sink_grid_sizes = grid_sizes.clone()
+                    sink_grid_sizes[:, 0] = persistent_sink_num_frames
+                    sink_k = causal_rope_apply(
+                        persistent_sink_raw_k,
+                        sink_grid_sizes,
+                        freqs,
+                        start_frame=sink_start_frame,
+                    ).type_as(v)
+                if inplace_sink:
+                    if is_appending:
+                        kv_cache["k"][:, :sink_tokens].copy_(sink_k)
+                    x = attention(roped_query, kv_cache["k"][:, :local_end_index], kv_cache["v"][:, :local_end_index])
+                else:
+                    x = attention(
+                        roped_query,
+                        torch.cat([sink_k, kv_cache["k"][:, local_start_for_window:local_end_index]], dim=1),
+                        torch.cat([persistent_sink_v.type_as(v), kv_cache["v"][:, local_start_for_window:local_end_index]], dim=1),
+                    )
+            elif sink_tokens > 0 and window_start > 0 and kv_cache.get("use_sink_attention", False):
+                local_start_for_window = max(sink_tokens, local_end_index - (max_attention_size - sink_tokens))
+                x = attention(
+                    roped_query,
+                    torch.cat([kv_cache["k"][:, :sink_tokens], kv_cache["k"][:, local_start_for_window:local_end_index]], dim=1),
+                    torch.cat([kv_cache["v"][:, :sink_tokens], kv_cache["v"][:, local_start_for_window:local_end_index]], dim=1),
+                )
             else:
                 x = attention(
                     roped_query,
@@ -769,8 +850,6 @@ class CasualWanAttentionBlock(nn.Module):
         # Self-attention with modulation
         attn_kwargs = {}
         if forcing_kv_state is not None:
-            # Only forwarded when set: the USP-replaced self-attn forward used
-            # in multi-GPU inference does not accept this keyword.
             attn_kwargs["forcing_kv_state"] = forcing_kv_state
         y = self.self_attn(
             (self.norm1(x).unflatten(dim=1, sizes=(num_frames, frame_seqlen)) * (1 + e[1]) + e[0]).flatten(1, 2),

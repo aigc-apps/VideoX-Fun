@@ -604,6 +604,7 @@ class WanSelfForcingPipeline(DiffusionPipeline):
         forcing_kv_dynamic_context_length: Optional[int] = None,
         forcing_kv_num_frame_patch: Optional[int] = None,
         forcing_kv_sim_retention_ratio: Optional[float] = None,
+        use_relative_sink: bool = False,
     ) -> Union[WanSelfForcingPipelineOutput, Tuple]:
         r"""
         Function invoked when calling the pipeline for Self-Forcing causal generation.
@@ -650,6 +651,11 @@ class WanSelfForcingPipeline(DiffusionPipeline):
                 (default 6).
             forcing_kv_sim_retention_ratio: Fraction of candidate segments
                 kept (default 0.33).
+            use_relative_sink: OPSD-V relative-sink attention. Captures the
+                pre-RoPE keys/values from the clean-context cache write of the
+                first chunk and re-applies RoPE at a history-relative frame
+                offset on later chunks. Requires transformer sink_size > 0 and
+                num_frame_per_block >= sink_size.
         
         Examples:
             ```python
@@ -848,7 +854,11 @@ class WanSelfForcingPipeline(DiffusionPipeline):
                     [0], dtype=torch.long, device=device)
                 # Drop per-cache Forcing-KV state so the keep-mask restarts clean
                 for cache in (self.kv_cache_pos[block_index], self.kv_cache_neg[block_index]):
-                    for key in ("forcing_kv", "_fkv_last_q", "_fkv_window_start", "_fkv_local_end"):
+                    for key in ("forcing_kv", "_fkv_last_q", "_fkv_window_start", "_fkv_local_end",
+                                "use_relative_sink", "relative_sink_inplace", "persistent_sink_raw_k", "persistent_sink_v",
+                                "persistent_sink_num_frames", "capture_sink_raw",
+                                "capture_sink_raw_any_start", "capture_sink_into_slots", "captured_sink_raw_k",
+                                "captured_sink_v", "captured_sink_num_frames"):
                         cache.pop(key, None)
             for block_index in range(len(self.crossattn_cache_pos)):
                 self.crossattn_cache_pos[block_index]["is_init"] = False
@@ -856,6 +866,23 @@ class WanSelfForcingPipeline(DiffusionPipeline):
         else:
             self._initialize_kv_cache(batch_size=batch_size, dtype=weight_dtype, device=device, frame_seq_length=frame_seq_length, num_latent_frames=num_latent_frames)
             self._initialize_crossattn_cache(batch_size=batch_size, dtype=weight_dtype, device=device)
+
+        if use_relative_sink:
+            sink_size = getattr(self.transformer.config, "sink_size", 0)
+            if sink_size <= 0:
+                raise ValueError("use_relative_sink requires transformer sink_size > 0.")
+            if num_frame_per_block < sink_size:
+                raise ValueError("use_relative_sink requires num_frame_per_block >= sink_size.")
+            if independent_first_frame and initial_latent is None and sink_size > 1:
+                raise ValueError("use_relative_sink requires the first block to contain at least sink_size frames.")
+            local_attn_size = getattr(self.transformer.config, "local_attn_size", -1)
+            if local_attn_size != -1 and local_attn_size < sink_size + num_frame_per_block:
+                raise ValueError("use_relative_sink requires local_attn_size to fit the sink and current block.")
+            if self._forcing_kv_enabled():
+                raise ValueError("Forcing-KV and use_relative_sink cannot be enabled together.")
+            relative_sink_caches = self.kv_cache_pos + (self.kv_cache_neg if do_classifier_free_guidance else [])
+            for cache in relative_sink_caches:
+                cache["use_relative_sink"] = True
 
         # Build all_num_frames list
         # Self-Forcing: T2V with independent_first_frame uses [1, 4, 4, 4, ...] pattern
@@ -1020,6 +1047,18 @@ class WanSelfForcingPipeline(DiffusionPipeline):
                 else:
                     streamed_videos.append(video_chunk)
 
+            # Capture the relative sink from the clean-context write, matching the
+            # official OPSD-V inference path rather than the noisy denoising step.
+            if use_relative_sink and block_idx == 0 and block_idx < len(all_num_frames) - 1:
+                sink_tokens = sink_size * frame_seq_length
+                for cache in relative_sink_caches:
+                    cache["capture_sink_raw"] = True
+                    cache["capture_sink_raw_any_start"] = True
+                    cache["capture_sink_into_slots"] = True
+                    cache["captured_sink_raw_k"] = torch.empty_like(cache["k"][:, :sink_tokens])
+                    cache["captured_sink_v"] = cache["v"][:, :sink_tokens]
+                    cache["captured_sink_num_frames"] = torch.zeros((), dtype=torch.long, device=device)
+
             # Update KV cache with clean context (timestep=context_noise) for next block
             # Reference: causal_inference.py line 227 - uses context_noise for KV cache update
             if block_idx < len(all_num_frames) - 1:
@@ -1063,6 +1102,23 @@ class WanSelfForcingPipeline(DiffusionPipeline):
                             cache_start=None,
                             forcing_kv_state={"clean_pass": True},
                         )
+
+            if use_relative_sink and block_idx == 0 and block_idx < len(all_num_frames) - 1:
+                for cache in relative_sink_caches:
+                    captured_k = cache.pop("captured_sink_raw_k", None)
+                    captured_v = cache.pop("captured_sink_v", None)
+                    captured_frames = cache.pop("captured_sink_num_frames", None)
+                    cache.pop("capture_sink_raw", None)
+                    cache.pop("capture_sink_raw_any_start", None)
+                    cache.pop("capture_sink_into_slots", None)
+                    if isinstance(captured_frames, torch.Tensor):
+                        captured_frames = int(captured_frames.item())
+                    if captured_k is None or captured_v is None or not captured_frames:
+                        raise RuntimeError("Failed to capture the relative sink from the first generated block.")
+                    cache["persistent_sink_raw_k"] = captured_k
+                    cache["persistent_sink_v"] = captured_v
+                    cache["persistent_sink_num_frames"] = captured_frames
+                    cache["relative_sink_inplace"] = True
 
             current_start_frame += current_num_frames
             cache_start_frame += current_num_frames

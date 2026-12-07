@@ -68,7 +68,7 @@ Mirror `pipeline_wan.py`. Required pieces:
                    num_frames=..., num_inference_steps=..., guidance_scale=...,
                    generator=None, ..., return_dict=True) -> Union[<Family>PipelineOutput, Tuple]: ...
   ```
-- Import schedulers from `..utils.fm_solvers` / `..utils.fm_solvers_unipc`, models from `..models`.
+- Import exported schedulers from `videox_fun.utils` and model classes from `videox_fun.models`.
 - Separate pipelines per task: base (`pipeline_<family>.py`), inpaint/i2v (`_inpaint`), control (`_control`), s2v, etc. Register all in `videox_fun/pipeline/__init__.py`, adding convenience aliases (e.g. `WanI2VPipeline = WanFunInpaintPipeline`) where existing code expects them.
 
 ## 3. Config — `config/<family>/<name>.yaml` (optional)
@@ -128,30 +128,9 @@ Anatomy, top to bottom (see `examples/wan2.1_fun/predict_t2v.py`):
 4. **Component loading**: transformer (`from_pretrained(..., transformer_additional_kwargs=...)`), optional `transformer_path`/`vae_path` override with `load_state_dict(strict=False)` + missing/unexpected key print, vae, tokenizer, text_encoder, and clip image encoder gated by `transformer.config.in_channels != vae.config.latent_channels`.
 5. **Scheduler selection dict**: `{"Flow": FlowMatchEulerDiscreteScheduler, "Flow_Unipc": FlowUniPCMultistepScheduler, "Flow_DPM++": FlowDPMSolverMultistepScheduler}[sampler_name]`; build with `filter_kwargs`.
 6. **Pipeline construction**: choose base vs inpaint/i2v/control pipeline by the model's channel condition.
-7. **Multi-GPU / FSDP / compile**: if `ulysses_degree>1 or ring_degree>1` call `transformer.enable_multi_gpus_inference()` and optionally `shard_model`; if `compile_dit`, `torch.compile` each `transformer.blocks[i]`.
-8. **`GPU_memory_mode` branching** — keep this exact order:
-   ```python
-   if GPU_memory_mode == "sequential_cpu_offload":
-       replace_parameters_by_name(transformer, ["modulation",], device=device)
-       transformer.freqs = transformer.freqs.to(device=device)
-       pipeline.enable_sequential_cpu_offload(device=device)
-   elif GPU_memory_mode == "model_group_offload":
-       register_auto_device_hook(pipeline.transformer)
-       safe_enable_group_offload(pipeline, onload_device=device, offload_device="cpu", offload_type="leaf_level", use_stream=True)
-   elif GPU_memory_mode == "model_cpu_offload_and_qfloat8":
-       convert_model_weight_to_float8(transformer, exclude_module_name=["modulation",], device=device)
-       convert_weight_dtype_wrapper(transformer, weight_dtype)
-       pipeline.enable_model_cpu_offload(device=device)
-   elif GPU_memory_mode == "model_cpu_offload":
-       pipeline.enable_model_cpu_offload(device=device)
-   elif GPU_memory_mode == "model_full_load_and_qfloat8":
-       convert_model_weight_to_float8(transformer, exclude_module_name=["modulation",], device=device)
-       convert_weight_dtype_wrapper(transformer, weight_dtype)
-       pipeline.to(device=device)
-   else:
-       pipeline.to(device=device)
-   ```
-9. **TeaCache / cfg_skip / Riflex** enablement, `generator = torch.Generator(device).manual_seed(seed)`, LoRA `merge_lora`.
+7. **Multi-GPU / FSDP**: if `ulysses_degree>1 or ring_degree>1` call `transformer.enable_multi_gpus_inference()` and optionally `shard_model`.
+8. **Memory mode**: where supported, use the exported `videox_fun.utils.apply_gpu_memory_mode(pipeline, GPU_memory_mode, device, weight_dtype)`. Check the current helper’s accepted modes and ordering with FSDP, quantization, offload, compile and LoRA; preserve necessary family-specific handling. Apply supported memory placement/quantization before compiling blocks.
+9. **TeaCache / cfg_skip / Riflex** enablement, `generator = None if seed is None else torch.Generator(device=device).manual_seed(seed)`, LoRA `merge_lora`.
 10. **Inference** under `torch.no_grad()`; align `video_length` to `vae.config.temporal_compression_ratio`; pass `video`/`mask_video` for i2v via `get_image_to_video_latent`.
 11. **`save_results()`**: `save_videos_grid(sample, path, fps=fps)` for video, PIL save for a single frame; only rank 0 saves when multi-GPU. LoRA `unmerge_lora` after.
 
@@ -159,16 +138,19 @@ Other entry points to mirror when needed: `app.py` (Gradio), `launch_api.py` (AP
 
 ## 5. Training scripts — `scripts/<family>/train*.py`
 
-Mirror `scripts/wan2.1_fun/train.py`. Structure:
-1. Diffusers-derived license header + `"""Modified from ..."""` note.
-2. Third-party imports, then the **same `sys.path` bootstrap**, then `from videox_fun.data/models/pipeline/utils import ...`.
-3. Helper funcs: `filter_kwargs`, `resize_mask`, `linear_decay`, `generate_timestep_with_lognorm`.
-4. **`log_validation(vae, text_encoder, tokenizer, clip_image_encoder, transformer3d, args, config, accelerator, weight_dtype, global_step)`** — builds the **inference Pipeline** from the live (unwrapped) transformer and runs it to produce sample videos under `output_dir/sample/`. Wrapped in try/except; handles DeepSpeed (`transformer3d.config` swap) and restores VAE/text-encoder placement (`low_vram`). **Reuse the pipeline; never write a separate sampler.**
-5. **`parse_args()`** — reuse the shared argument surface: `--config_path`, `--pretrained_model_name_or_path`, `--train_data_dir`, `--train_data_meta`, `--image_sample_size`/`--video_sample_size`/`--token_sample_size`, `--video_sample_n_frames`, `--video_sample_stride`, `--train_batch_size`, `--gradient_accumulation_steps`, `--learning_rate`, `--lr_scheduler`, `--lr_warmup_steps`, `--checkpointing_steps`, `--output_dir`, `--mixed_precision`, `--gradient_checkpointing`, `--enable_bucket`, `--random_hw_adapt`, `--training_with_video_token_length`, `--uniform_sampling`, `--low_vram`, `--train_mode`, `--trainable_modules`, LoRA args (`--use_lora`, `--rank`, ...), `--validation_prompts`/`--validation_paths`. Add new args only when the family genuinely needs them.
-6. **`main()`** — Accelerator setup, DeepSpeed/FSDP zero-stage handling (auto-sets `save_state`), model loading via config, dataset + bucket sampler from `videox_fun.data`, trainable-module filtering / LoRA network via `create_network`, optimizer + `get_scheduler`, `accelerator.prepare`, checkpoint save/load hooks, training loop with timestep sampling, loss, `log_validation` at intervals, and final weight/LoRA save.
+For a new full-model trainer, use the closest actual `scripts/<family>/train*.py` as the reference for header, imports, function order, argument surface, dataset, validation, optimizer, distributed setup, checkpoint hooks and loop. Keep the relevant existing cleanup, device placement and backend handling.
+
+### Existing-family algorithm port and one-pass verification
+
+1. Pin the requested source implementation/revision and choose the closest target-family trainer. Compare their real behavior before editing. Keep algorithm logic in the trainer when that is the family convention; preserve function order and avoid new one-use wrappers or model/pipeline changes unless they are necessary.
+2. Audit the algorithm’s math and data flow against the source: grouping and policy/reward/reference/gradient paths for GRPO; teacher/student, rollout, loss and cache scope for distillation or self-forcing. Compare scheduler initialization, timestep warping, VAE mean versus sampling, RNG and precision. Trace conditioning through dataset, collate, augmentation, model and inference where used. Compare before/after behavior and distinguish new regressions from pre-existing defects; identify intentional departures and investigate NaN/Inf.
+3. Reuse public `videox_fun.utils` helpers such as `create_optimizer`, `initialize_training_seed` and `PauseAwareTqdm` when applicable. Preserve `seed=None` support, original validation cleanup, checkpoint hooks and the appropriate FSDP/DeepSpeed backward and save semantics.
+4. Build a risk-based test matrix once for the changed branches: relevant prompt/image/video input, fixed/bucketed shape, supported precision and user-selected backend; step/epoch validation if applicable; LoRA/EMA and KV/cache paths if changed. Add deterministic small numerical probes against the reference where feasible. For structured conditioning, exercise applicable bucket/non-bucket, fixed/cropped sizes, image/video, short sequences and missing/malformed inputs. For camera geometry, verify temporal alignment, rotation validity, vector axes and intrinsic transformations through resize/crop; check that errors do not silently become empty conditioning or endless retries unless explicitly intended.
+5. When checkpointing is affected, run an actual save **and** resume into continued training. Inspect model/optimizer and progress restoration as applicable, finite loss and parameter updates; a directory or successful save is not a resume test. Long training and sample quality evaluations should match the user’s request and available resources.
+6. Run the bundled checker (see `SKILL.md`) against the selected changed files and optional trainer/doc pairs. Treat its structural notes as prompts for review, not failures or proof of correctness. Fix confirmed issues, rerun only affected checks, and report tested and untested scenarios.
 
 ### Resolution args — `--video_sample_size` (+ `--fix_sample_size`)
-Canvas resolution is always driven by a **single square** `--video_sample_size` (`type=int`, height = width) — never by separate `--video_sample_height` / `--video_sample_width`. When a **fixed non-square shape** is required, add `--fix_sample_size` (`nargs=2, type=int, default=None`, `[height, width]`) that overrides the square size; mirror `scripts/wan2.2_fun/train_lora.py`, `scripts/z_image/train_distill.py`. Derive the effective `height` / `width` once in `parse_args()` and reuse them everywhere downstream:
+A common family pattern uses a **single square** `--video_sample_size` (`type=int`, height = width). When a **fixed non-square shape** is required, the same families use `--fix_sample_size` (`nargs=2, type=int, default=None`, `[height, width]`) that overrides the square size; mirror `scripts/wan2.2_fun/train_lora.py`, `scripts/z_image/train_distill.py`. Follow the target family’s existing arguments and derive effective `height` / `width` once where appropriate:
 ```python
 parser.add_argument("--video_sample_size", type=int, default=1280)
 parser.add_argument("--fix_sample_size", nargs=2, type=int, default=None,
@@ -181,22 +163,16 @@ else:
 ```
 In bucket datasets `--fix_sample_size` also forces `random_hw_adapt=False` / `training_with_video_token_length=False` and bumps `video_sample_size = max(max(fix_sample_size), video_sample_size)`; in data-free scripts (e.g. `scripts/minimax_h3/train_pdd_lora.py`) it simply pins the generation canvas. Always validate the size against the patch/VAE constraint (minimax_h3: `% 32`). The `.sh` launcher passes it space-separated (`nargs=2`): `--fix_sample_size 768 1344`.
 
-### Launcher — `scripts/<family>/train*.sh`
-`export MODEL_NAME/DATASET_NAME/DATASET_META_NAME`, then `accelerate launch --mixed_precision="bf16" scripts/<family>/train.py --config_path=... <full arg list>`. Include commented I2V/control variants and DeepSpeed/NCCL notes as the existing scripts do.
+### Launcher and docs
 
-### Docs — `README_TRAIN.md` + `README_TRAIN_zh-CN.md`
-Aligned bilingual pair: identical section order, identical commands and parameter tables; only the prose language differs. Follow the top-level section order used across existing training READMEs.
+Adapt the closest task-specific launcher and `README_TRAIN*.md` English/`_zh-CN` pair. Keep their established section order, supported backend and runnable commands aligned. Use the requested/default task data, direct paths and short output directories; do not add automatic resume, extra files or explanatory sections unless needed or requested.
 
-## 6. Shared infrastructure map (reuse, never reimplement)
+## 6. Shared infrastructure map
 
 | Need | Import from |
 |------|-------------|
-| Flow/DPM/UniPC schedulers | `diffusers`, `videox_fun.utils.fm_solvers`, `videox_fun.utils.fm_solvers_unipc` |
-| LoRA create/merge/unmerge/convert | `videox_fun.utils.lora_utils` |
-| FP8 quantization | `videox_fun.utils.fp8_optimization` |
-| Group / leaf offload hooks | `videox_fun.utils.group_offload` |
-| Multi-GPU device + FSDP shard + seq-parallel attn | `videox_fun.dist` |
-| Save video/audio, image→video latents, kwarg filter, dimension calc | `videox_fun.utils.utils` |
+| Schedulers, LoRA, quantization, memory placement, IO and training helpers | `videox_fun.utils`, when exported there; inspect the current checkout |
+| Multi-GPU device + FSDP shard + sequence parallelism | `videox_fun.dist` |
 | Datasets + bucket/aspect-ratio samplers + masks | `videox_fun.data` |
 | TeaCache coefficients | `videox_fun.models.cache_utils` |
 
@@ -215,10 +191,10 @@ Aligned bilingual pair: identical section order, identical commands and paramete
 
 ## 8. Training data pipeline — dataset & sampler selection
 
-Pick the dataset by **task / `train_mode`**, then the sampler by **`enable_bucket`** and dataset type. All datasets/samplers come from `videox_fun.data` — never write a new one.
+Pick the dataset by **task / `train_mode`**, then the sampler by **`enable_bucket`** and dataset type. Prefer existing datasets/samplers from `videox_fun.data`; add a new one only when the task requires a genuinely different contract.
 
 ### Annotation format — the `train_data_meta` file (`metadata.json` / `.csv`)
-Every dataset class reads an annotation file (`args.train_data_meta`) that indexes the media under `args.train_data_dir` (`data_root`). `ImageVideoDataset` accepts **`.json`** (a top-level array of records) or **`.csv`** (`csv.DictReader`; the header row is the field names). Each record for ordinary image/video training:
+For media training, `ImageVideoDataset` reads an annotation file (`args.train_data_meta`) that indexes media under `args.train_data_dir` (`data_root`). It accepts **`.json`** (a top-level array of records) or **`.csv`** (`csv.DictReader`; the header row is the field names). Each record for ordinary image/video training:
 
 | Field | Required | Meaning |
 |-------|----------|---------|
@@ -241,8 +217,8 @@ train/00000001.jpg,"a dog running on the beach",image
 
 **Variant datasets append extra fields to this same record shape**, each consumed by its own class (see the table below) — e.g. camera-pose adds `action_path` (`LingbotImageVideoDataset`), object/VACE/S2V variants add object fields (`object_file_path` / `objects`). The demo folders also ship several augmented metadata variants (next subsection). Always read the target class's `get_batch` for the exact fields it consumes.
 
-### Ready-made demo datasets — the standard test data (never invent a test set)
-Smoke tests, `log_validation` checks, and doc examples all run on the official demo datasets under `datasets/`, downloaded from ModelScope as `PAI/<name>`:
+### Ready-made demo datasets
+For compatible media tasks, these are a useful default for end-to-end smoke tests and public examples. Use explicitly requested data instead when supplied; small synthetic inputs are also suitable for isolated correctness probes. Prompt-only `TextDataset` records need a `text` field, not media paths. Demo datasets can be downloaded from ModelScope as `PAI/<name>`:
 ```bash
 modelscope download --dataset PAI/X-Fun-Videos-Demo --local_dir ./datasets/X-Fun-Videos-Demo
 ```
@@ -274,7 +250,7 @@ Regenerate the width/height variant with the shipped helper when adding your own
 
 `audio_path` optionality differs per class (`videox_fun/data/dataset_video.py`): `VideoSpeechDataset` reads `video_dict['audio_path']` directly, so it is **required**; `VideoSpeechControlDataset` uses `.get('audio_path')` and **falls back to the video file's own audio track** when the field is absent.
 
-### Dataset by task (all take `train_data_meta, train_data_dir, ...`)
+### Dataset by task (inspect each constructor and input contract)
 | Task / mode | Dataset class | Used by | Key kwargs |
 |-------------|--------------|---------|-----------|
 | T2V / I2V base (`normal` + inpaint) | `ImageVideoDataset` | `train.py`, `train_lora.py`, t2i `train.py` | `enable_inpaint = train_mode != "normal"`, `video_sample_size/stride/n_frames`, `image_sample_size`, `video_repeat` |
@@ -300,7 +276,8 @@ Regenerate the width/height variant with the shipped helper when adding your own
 
 `aspect_ratio_sample_size` is built from `ASPECT_RATIO_512` scaled by `args.video_sample_size`; `get_closest_ratio` picks the bucket inside `collate_fn`.
 
-### Universal DataLoader creation pattern
+### Media DataLoader creation pattern
+This example assumes `initialize_training_seed(args, accelerator)` has already resolved `seed=None` to a shared integer. Prompt-only tasks use their own `BatchSampler` path.
 ```python
 batch_sampler_generator = torch.Generator().manual_seed(args.seed)
 if args.enable_bucket:
@@ -364,14 +341,14 @@ Pick the pipeline by **task**; the `predict_<task>.py` name and its inputs follo
 | `_refine` | Two-stage refine pass |
 | `_ref` / `_camera` | Adds reference-image / camera conditioning |
 
-All variants keep the identical config block, `GPU_memory_mode` branching, and `save_results()` from Section 4 — only the loaded VAE/transformer and pipeline class change.
+Adapt the closest variant’s config, supported memory modes and result saving; check family-specific differences instead of assuming all variants are identical.
 
 ## 10. Preprocessing — offline training-data generation (multi-GPU + safetensors)
 
-Here "preprocessing" means **generating/caching training data offline** with the teacher / VAE / text-encoder — latents, ODE-trajectory pairs, prompt/text embeddings — so training just reads cached tensors instead of re-encoding every step. Canonical example: `scripts/wan2.1_self_forcing/generate_ode_pairs.py` (+ `generate_ode_pairs.sh`); the loader-side contract is `ImageVideoSafetensorsDataset` in `videox_fun/data/dataset_image_video.py`. Two rules are non-negotiable.
+Here "preprocessing" means **generating/caching training data offline** with the teacher / VAE / text-encoder — latents, ODE-trajectory pairs, prompt/text embeddings — so training just reads cached tensors instead of re-encoding every step. Canonical example: `scripts/wan2.1_self_forcing/generate_ode_pairs.py` (+ `generate_ode_pairs.sh`); the loader-side contract is `ImageVideoSafetensorsDataset` in `videox_fun/data/dataset_image_video.py`. Follow the existing cache format and support the required execution environment.
 
-### Rule 1 — multi-GPU is mandatory
-Never a single-GPU / hardcoded `cuda:0` loop. Launch with `accelerate launch` and shard work across ranks by interleaving:
+### Rule 1 — multi-GPU-capable generation
+For shared generators, avoid hardcoding `cuda:0`; `accelerate launch` can shard work across ranks by interleaving. A single-process smoke test is also valid:
 ```python
 from accelerate import Accelerator
 accelerator = Accelerator(mixed_precision=args.mixed_precision)
@@ -392,7 +369,7 @@ if accelerator.is_main_process:                      # write the JSON index once
     json.dump([{"file_path": p} for p in all_safetensor_paths],
               open(os.path.join(args.output_folder, "outputs.json"), "w"), ensure_ascii=False, indent=4)
 ```
-Launcher (`.sh`): `accelerate launch --mixed_precision="bf16" scripts/<family>/generate_<...>.py --pretrained_model_name_or_path=... --config_path=config/<family>/*.yaml --output_folder=datasets/<...> ...`. Reuse `videox_fun.models` + config-driven `from_pretrained` (Section 3) and `videox_fun.utils.utils.save_videos_grid` for sample previews — do not write a new loader.
+Launcher (`.sh`): `accelerate launch --mixed_precision="bf16" scripts/<family>/generate_<...>.py --pretrained_model_name_or_path=... --config_path=config/<family>/*.yaml --output_folder=datasets/<...> ...`. Reuse `videox_fun.models` + config-driven `from_pretrained` (Section 3) and `videox_fun.utils.save_videos_grid` for sample previews — do not write a new loader.
 
 ### Rule 2 — store as safetensors; do NOT use LMDB or `.pt`
 Save every cached tensor with `safetensors.torch.save_file`, one `.safetensors` per sample (or per tensor), plus a JSON index of `{"file_path": ...}` entries:
