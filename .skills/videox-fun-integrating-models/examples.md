@@ -1,6 +1,6 @@
 # VideoX-Fun Integration Skeletons
 
-Starting templates. **Always open the mirrored family's real file and adapt it** — these skeletons show shape and required reuse points, not full implementations. Replace `<family>` / `<Family>` / `<task>`.
+Starting templates for a new model family. Open the closest real file and adapt only what the task needs; for an algorithm port, preserve the existing family trainer instead of recreating this skeleton. Replace `<family>` / `<Family>` / `<task>`.
 
 ## Config — `config/<family>/<variant>.yaml` (optional)
 
@@ -59,15 +59,9 @@ from videox_fun.models import (AutoencoderKL<Family>, <Family>TextEncoder,
                                <Family>Transformer3DModel)
 from videox_fun.models.cache_utils import get_teacache_coefficients
 from videox_fun.pipeline import <Family>Pipeline
-from videox_fun.utils import register_auto_device_hook, safe_enable_group_offload
-from videox_fun.utils.fm_solvers import FlowDPMSolverMultistepScheduler
-from videox_fun.utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
-from videox_fun.utils.fp8_optimization import (convert_model_weight_to_float8,
-                                               convert_weight_dtype_wrapper,
-                                               replace_parameters_by_name)
-from videox_fun.utils.lora_utils import merge_lora, unmerge_lora
-from videox_fun.utils.utils import (filter_kwargs, get_image_to_video_latent,
-                                    save_videos_grid)
+from videox_fun.utils import (FlowDPMSolverMultistepScheduler, FlowUniPCMultistepScheduler,
+                               apply_gpu_memory_mode, filter_kwargs, get_image_to_video_latent,
+                               merge_lora, save_videos_grid, unmerge_lora)
 
 # --- user config block (keep the conventional order + comments) ---
 GPU_memory_mode     = "sequential_cpu_offload"
@@ -144,29 +138,11 @@ if ulysses_degree > 1 or ring_degree > 1:
         pipeline.transformer = partial(shard_model, device_id=device, param_dtype=weight_dtype)(pipeline.transformer)
     if fsdp_text_encoder:
         pipeline.text_encoder = partial(shard_model, device_id=device, param_dtype=weight_dtype)(pipeline.text_encoder)
+# Check the helper's supported ordering with the family's FSDP/offload settings.
+apply_gpu_memory_mode(pipeline, GPU_memory_mode, device, weight_dtype)
 if compile_dit:
     for i in range(len(pipeline.transformer.blocks)):
         pipeline.transformer.blocks[i] = torch.compile(pipeline.transformer.blocks[i])
-
-# --- GPU_memory_mode branching (keep this exact order) ---
-if GPU_memory_mode == "sequential_cpu_offload":
-    replace_parameters_by_name(transformer, ["modulation",], device=device)
-    pipeline.enable_sequential_cpu_offload(device=device)
-elif GPU_memory_mode == "model_group_offload":
-    register_auto_device_hook(pipeline.transformer)
-    safe_enable_group_offload(pipeline, onload_device=device, offload_device="cpu", offload_type="leaf_level", use_stream=True)
-elif GPU_memory_mode == "model_cpu_offload_and_qfloat8":
-    convert_model_weight_to_float8(transformer, exclude_module_name=["modulation",], device=device)
-    convert_weight_dtype_wrapper(transformer, weight_dtype)
-    pipeline.enable_model_cpu_offload(device=device)
-elif GPU_memory_mode == "model_cpu_offload":
-    pipeline.enable_model_cpu_offload(device=device)
-elif GPU_memory_mode == "model_full_load_and_qfloat8":
-    convert_model_weight_to_float8(transformer, exclude_module_name=["modulation",], device=device)
-    convert_weight_dtype_wrapper(transformer, weight_dtype)
-    pipeline.to(device=device)
-else:
-    pipeline.to(device=device)
 
 # --- teacache / cfg_skip / riflex / lora ---
 coefficients = get_teacache_coefficients(model_name) if enable_teacache else None
@@ -175,7 +151,7 @@ if coefficients is not None:
                                          num_skip_start_steps=num_skip_start_steps, offload=teacache_offload)
 if cfg_skip_ratio is not None:
     pipeline.transformer.enable_cfg_skip(cfg_skip_ratio, num_inference_steps)
-generator = torch.Generator(device=device).manual_seed(seed)
+generator = None if seed is None else torch.Generator(device=device).manual_seed(seed)
 if lora_path is not None:
     pipeline = merge_lora(pipeline, lora_path, lora_weight, device=device, dtype=weight_dtype)
 
@@ -231,8 +207,8 @@ from diffusers.utils import BaseOutput, logging, replace_example_docstring
 from diffusers.utils.torch_utils import randn_tensor
 
 from ..models import AutoencoderKL<Family>, <Family>Transformer3DModel
-from ..utils.fm_solvers import FlowDPMSolverMultistepScheduler, get_sampling_sigmas
-from ..utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
+from videox_fun.utils import FlowDPMSolverMultistepScheduler, FlowUniPCMultistepScheduler
+from ..utils.fm_solvers import get_sampling_sigmas  # not exported by videox_fun.utils
 
 logger = logging.get_logger(__name__)
 EXAMPLE_DOC_STRING = """Examples:\n```python\npass\n```"""
@@ -312,7 +288,7 @@ from .<family>_transformer3d import <Family>Transformer3DModel
 from .<family>_vae import AutoencoderKL<Family>
 ```
 
-## Training — `scripts/<family>/train.py` (key reuse points)
+## Training — `scripts/<family>/train.py` (new full-model example)
 
 ```python
 """Modified from https://github.com/huggingface/diffusers/.../train_text_to_image.py"""
@@ -328,8 +304,7 @@ from videox_fun.data import (ASPECT_RATIO_512, AspectRatioBatchImageVideoSampler
                              get_closest_ratio, get_random_mask)
 from videox_fun.models import AutoencoderKL<Family>, <Family>Transformer3DModel
 from videox_fun.pipeline import <Family>Pipeline          # REUSED for validation
-from videox_fun.utils.lora_utils import create_network     # for train_lora
-from videox_fun.utils.utils import save_videos_grid, get_image_to_video_latent
+from videox_fun.utils import create_network, get_image_to_video_latent, initialize_training_seed, save_videos_grid
 
 def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config,
                    accelerator, weight_dtype, global_step):
@@ -349,6 +324,7 @@ def parse_args():
 def main():
     args = parse_args()
     accelerator = Accelerator(mixed_precision=args.mixed_precision, ...)
+    initialize_training_seed(args, accelerator)  # resolves None to a shared seed
     config = OmegaConf.load(args.config_path)
     # load transformer/vae/text_encoder via config
 
@@ -359,7 +335,7 @@ def main():
     #   Speech/audio (S2V)     -> VideoSpeechDataset / VideoSpeechControlDataset
     #   Animate                -> VideoAnimateDataset
     #   Distill text / GRPO / DPO -> TextDataset
-    # Smoke-test on the matching official demo dataset (reference.md §8), e.g.
+    # A matching demo dataset is a default for media smoke tests (reference.md §8), e.g.
     #   datasets/X-Fun-Videos-Demo + metadata_add_width_height.json for T2V/I2V.
     train_dataset = ImageVideoDataset(
         args.train_data_meta, args.train_data_dir,
@@ -406,7 +382,7 @@ if __name__ == "__main__":
 
 ```bash
 export MODEL_NAME="models/Diffusion_Transformer/<Family>-Model"
-# Test data = the official demo dataset matching the task (reference.md §8). Download once, e.g.:
+# Default media demo matching the task (reference.md §8). Download once, e.g.:
 #   modelscope download --dataset PAI/X-Fun-Videos-Demo --local_dir ./datasets/X-Fun-Videos-Demo
 #   T2I -> X-Fun-Images-Demo | control -> X-Fun-{Videos,Images}-Controls-Demo
 #   S2V -> X-Fun-Videos-Audios-Demo | image edit -> X-Fun-Images-Edit-Demo
@@ -439,7 +415,7 @@ accelerate launch --mixed_precision="bf16" scripts/<family>/train.py \
 
 ## Preprocessing (data gen) — `scripts/<family>/generate_<...>.py`
 
-Offline generation of cached training data (latents / ODE-trajectory pairs / prompt embeddings). **Always multi-GPU** (`accelerate launch` + `Accelerator`) and **always safetensors** (`safetensors.torch.save_file` + an `outputs.json` index for `ImageVideoSafetensorsDataset`) — never LMDB, never `.pt`. Mirror `scripts/wan2.1_self_forcing/generate_ode_pairs.py`:
+Offline generation of cached training data (latents / ODE-trajectory pairs / prompt embeddings). Support multi-GPU when needed (`accelerate launch` + `Accelerator`) and use the existing cache format, typically **safetensors** (`safetensors.torch.save_file` + an `outputs.json` index for `ImageVideoSafetensorsDataset`) — never LMDB, never `.pt`. Mirror `scripts/wan2.1_self_forcing/generate_ode_pairs.py`:
 
 ```python
 # ...license header + sys.path bootstrap...
@@ -449,7 +425,7 @@ from omegaconf import OmegaConf
 from safetensors.torch import save_file
 from tqdm import tqdm
 from videox_fun.models import AutoencoderKLWan, WanT5EncoderModel, WanTransformer3DModel  # reuse repo models
-from videox_fun.utils.utils import save_videos_grid                                         # reuse repo IO
+from videox_fun.utils import save_videos_grid                                         # reuse repo IO
 
 def main():
     args = parse_args()   # --pretrained_model_name_or_path --config_path --caption_path --output_folder

@@ -38,7 +38,7 @@ from .lora_utils import (LoadedTaomateH3LoRA, TaomateH3LoRACheckpointError,
                          canonical_taomate_h3_lora_targets,
                          convert_peft_lora_to_kohya_lora,
                          convert_taomate_h3_adapter, create_network,
-                         load_taomate_h3_adapter, merge_lora,
+                         load_lora_safetensors, load_taomate_h3_adapter, merge_lora,
                          official_to_kohya_lora_state_dict, unmerge_lora)
 from .lora_utils_pdd import (PDD_EMA_WEIGHTS_NAME,
                              PDD_LEGACY_LIVE_WEIGHTS_NAME, PDD_WEIGHTS_NAME,
@@ -49,7 +49,7 @@ from .lora_utils_pdd import (PDD_EMA_WEIGHTS_NAME,
 from .perf_metrics import install as install_perf_metrics
 from .perf_metrics import install_training as install_perf_training
 from .perf_metrics import instrument_pipeline
-from .sd3_sde_with_logprob import sde_step_with_logprob
+from .sd3_sde_with_logprob import mean_over_action, sde_step_with_logprob
 from .tqdm_bar import PauseAwareTqdm
 from .training_utils import (add_training_precision_args,
                              apply_trainable_module_learning_rates,
@@ -57,12 +57,13 @@ from .training_utils import (add_training_precision_args,
                              checkpoint_phase,
                              configure_gradient_checkpointing_save_on_cpu,
                              configure_training_precision, create_optimizer,
-                             initialize_training_seed, load_diffusers_checkpoint,
-                             load_training_generator_state, move_adamw_moments,
-                             parse_trainable_module_learning_rates,
+                             initialize_training_seed, latest_training_checkpoint,
+                             load_diffusers_checkpoint, load_training_generator_state,
+                             move_adamw_moments, parse_trainable_module_learning_rates,
                              preserve_validation_rng, prune_lora_exports,
-                             resolve_resume_checkpoint, restore_checkpoint_sampler_seed,
-                             save_lora_weights, save_training_generator_state)
+                             register_checkpoint_state, resolve_resume_checkpoint,
+                             restore_checkpoint_sampler_seed, save_lora_weights,
+                             save_training_generator_state)
 from .trigflow_sampler import (RectifiedFlow_TrigFlowWrapper,
                                sample_trigflow_timesteps)
 from .utils import (SegmentVideoSaver, StreamVideoSaver, calculate_dimensions,

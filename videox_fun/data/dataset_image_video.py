@@ -28,8 +28,8 @@ except ImportError:
     from .utils import AVVideoReader as VideoReader
 
 from .utils import (VIDEO_READER_TIMEOUT, VideoReader_contextmanager,
-                    get_random_mask, get_video_reader_batch, padding_image,
-                    process_pose_file, process_pose_params, resize_frame,
+                    get_random_mask, get_video_reader_batch, get_video_sample_rng, padding_image,
+                    process_pose_file, resize_frame,
                     resize_image_with_target_area, sample_clip_start)
 
 
@@ -100,6 +100,8 @@ class ImageVideoDataset(Dataset):
         inpaint_mask_fill_value=0,
         return_file_name=False,
         random_start=True,
+        inpaint_image_start_only=False,
+        video_sample_seed=None,
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
@@ -133,12 +135,20 @@ class ImageVideoDataset(Dataset):
         self.text_drop_ratio = text_drop_ratio
         self.enable_inpaint = enable_inpaint
         self.inpaint_mask_fill_value = inpaint_mask_fill_value
+        self.inpaint_image_start_only = inpaint_image_start_only
         self.return_file_name = return_file_name
 
         self.video_length_drop_start = video_length_drop_start
         self.video_length_drop_end = video_length_drop_end
         # Whether the clip start is drawn randomly (training) or pinned (validation/eval); see `sample_clip_start`.
         self.random_start = random_start
+        # Fix video clip selection per index and epoch when a seed is provided.
+        # Update the shared epoch before each epoch; persistent workers see the change.
+        self.video_sample_seed = video_sample_seed
+        self.video_sample_epoch = (
+            torch.zeros((), dtype=torch.int64, device="cpu").share_memory_()
+            if video_sample_seed is not None else None
+        )
 
         # Video params: resize, center crop, normalize to [-1, 1]
         self.video_sample_stride    = video_sample_stride
@@ -197,6 +207,7 @@ class ImageVideoDataset(Dataset):
                 start_idx = sample_clip_start(
                     video_length, clip_length,
                     drop_start=self.video_length_drop_start, random_start=self.random_start,
+                    rng=get_video_sample_rng(self.video_sample_seed, self.video_sample_epoch, self.length, idx),
                 )
                 batch_index = np.linspace(start_idx, start_idx + clip_length - 1, min_sample_n_frames, dtype=int)
 
@@ -275,7 +286,7 @@ class ImageVideoDataset(Dataset):
                 idx = random.randint(0, self.length-1)
 
         if self.enable_inpaint and not self.enable_bucket:
-            mask = get_random_mask(pixel_values.size())
+            mask = get_random_mask(pixel_values.size(), image_start_only=self.inpaint_image_start_only)
             # Fill masked regions with configurable value (default -1.0, some models use 0.0)
             mask_pixel_values = torch.where(mask.bool(), torch.tensor(self.inpaint_mask_fill_value), pixel_values)
             sample["mask_pixel_values"] = mask_pixel_values
@@ -373,6 +384,7 @@ class LingbotImageVideoDataset(ImageVideoDataset):
                 start_idx = sample_clip_start(
                     video_length, clip_length,
                     drop_start=self.video_length_drop_start, random_start=self.random_start,
+                    rng=get_video_sample_rng(self.video_sample_seed, self.video_sample_epoch, self.length, idx),
                 )
                 batch_index = np.linspace(start_idx, start_idx + clip_length - 1, min_sample_n_frames, dtype=int)
 
@@ -480,7 +492,7 @@ class LingbotImageVideoDataset(ImageVideoDataset):
                 idx = random.randint(0, self.length - 1)
 
         if self.enable_inpaint and not self.enable_bucket:
-            mask = get_random_mask(pixel_values.size())
+            mask = get_random_mask(pixel_values.size(), image_start_only=self.inpaint_image_start_only)
             mask_pixel_values = torch.where(mask.bool(), torch.tensor(self.inpaint_mask_fill_value), pixel_values)
             sample["mask_pixel_values"] = mask_pixel_values
             sample["mask"] = mask
@@ -514,6 +526,8 @@ class ImageVideoControlDataset(Dataset):
         padding_subject_info=True,
         return_file_name=False,
         random_start=True,
+        inpaint_image_start_only=False,
+        video_sample_seed=None,
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
@@ -547,6 +561,7 @@ class ImageVideoControlDataset(Dataset):
         self.text_drop_ratio = text_drop_ratio
         self.enable_inpaint = enable_inpaint
         self.inpaint_mask_fill_value = inpaint_mask_fill_value
+        self.inpaint_image_start_only = inpaint_image_start_only
         self.enable_camera_info = enable_camera_info
         self.enable_subject_info = enable_subject_info
         self.padding_subject_info = padding_subject_info
@@ -556,6 +571,11 @@ class ImageVideoControlDataset(Dataset):
         self.video_length_drop_end = video_length_drop_end
         # Whether the clip start is drawn randomly (training) or pinned (validation/eval); see `sample_clip_start`.
         self.random_start = random_start
+        self.video_sample_seed = video_sample_seed
+        self.video_sample_epoch = (
+            torch.zeros((), dtype=torch.int64, device="cpu").share_memory_()
+            if video_sample_seed is not None else None
+        )
 
         # Video params: resize, center crop, normalize to [-1, 1]
         self.video_sample_stride    = video_sample_stride
@@ -568,14 +588,6 @@ class ImageVideoControlDataset(Dataset):
                 transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
             ]
         )
-        if self.enable_camera_info:
-            # Camera info only needs resize and crop, no normalization
-            self.video_transforms_camera = transforms.Compose(
-                [
-                    transforms.Resize(min(self.video_sample_size)),
-                    transforms.CenterCrop(self.video_sample_size)
-                ]
-            )
 
         # Image params: resize, center crop, normalize to [-1, 1]
         self.image_sample_size  = tuple(image_sample_size) if not isinstance(image_sample_size, int) else (image_sample_size, image_sample_size)
@@ -603,6 +615,7 @@ class ImageVideoControlDataset(Dataset):
                 video_dir = os.path.join(self.data_root, video_id)
 
             with VideoReader_contextmanager(video_dir, num_threads=2) as video_reader:
+                video_frame_count = len(video_reader)
                 # Calculate frame sampling range with length dropout
                 min_sample_n_frames = min(
                     self.video_sample_n_frames, 
@@ -622,6 +635,7 @@ class ImageVideoControlDataset(Dataset):
                 start_idx = sample_clip_start(
                     video_length, clip_length,
                     drop_start=self.video_length_drop_start, random_start=self.random_start,
+                    rng=get_video_sample_rng(self.video_sample_seed, self.video_sample_epoch, self.length, idx),
                 )
                 batch_index = np.linspace(start_idx, start_idx + clip_length - 1, min_sample_n_frames, dtype=int)
 
@@ -666,23 +680,21 @@ class ImageVideoControlDataset(Dataset):
                 control_video_path = None
             
             if self.enable_camera_info:
-                # Camera parameters from txt file
+                # Camera parameters from txt file. Keep the selected raw pose params in both
+                # bucket modes: the training collate turns them into plucker embeddings via
+                # process_pose_params at the target resolution.
                 if control_video_path is not None and control_video_path.lower().endswith('.txt'):
-                    if not self.enable_bucket:
-                        control_pixel_values = torch.zeros_like(pixel_values)
-                        control_camera_values = process_pose_file(control_video_path, width=self.video_sample_size[1], height=self.video_sample_size[0])
-                        control_camera_values = torch.from_numpy(control_camera_values).permute(0, 3, 1, 2).contiguous()
-                        control_camera_values = F.interpolate(control_camera_values, size=(len(video_reader), control_camera_values.size(3)), mode='bilinear', align_corners=True)
-                        control_camera_values = self.video_transforms_camera(control_camera_values)
-                    else:
-                        control_pixel_values = np.zeros_like(pixel_values)
-                        control_camera_values = process_pose_file(control_video_path, width=self.video_sample_size[1], height=self.video_sample_size[0], return_poses=True)
-                        control_camera_values = torch.from_numpy(np.array(control_camera_values)).unsqueeze(0).unsqueeze(0)
-                        control_camera_values = F.interpolate(control_camera_values, size=(len(video_reader), control_camera_values.size(3)), mode='bilinear', align_corners=True)[0][0]
-                        control_camera_values = np.array([control_camera_values[index] for index in batch_index])
+                    control_camera_values = process_pose_file(
+                        control_video_path, width=self.video_sample_size[1], height=self.video_sample_size[0], return_poses=True
+                    )
+                    control_camera_values = torch.from_numpy(np.array(control_camera_values)).unsqueeze(0).unsqueeze(0)
+                    control_camera_values = F.interpolate(
+                        control_camera_values, size=(video_frame_count, control_camera_values.size(3)), mode='bilinear', align_corners=True
+                    )[0][0]
+                    control_camera_values = np.array([control_camera_values[index] for index in batch_index])
                 else:
-                    control_pixel_values = torch.zeros_like(pixel_values) if not self.enable_bucket else np.zeros_like(pixel_values)
                     control_camera_values = None
+                control_pixel_values = torch.zeros_like(pixel_values) if not self.enable_bucket else np.zeros_like(pixel_values)
             else:
                 # Load control video (Canny/Depth/Pose)
                 if control_video_path is not None:
@@ -834,7 +846,7 @@ class ImageVideoControlDataset(Dataset):
                 idx = random.randint(0, self.length-1)
 
         if self.enable_inpaint and not self.enable_bucket:
-            mask = get_random_mask(pixel_values.size())
+            mask = get_random_mask(pixel_values.size(), image_start_only=self.inpaint_image_start_only)
             # Fill masked regions with configurable value (default -1.0, some models use 0.0)
             mask_pixel_values = torch.where(mask.bool(), torch.tensor(self.inpaint_mask_fill_value), pixel_values)
             sample["mask_pixel_values"] = mask_pixel_values

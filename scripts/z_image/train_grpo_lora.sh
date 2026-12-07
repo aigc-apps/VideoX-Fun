@@ -1,15 +1,16 @@
+#!/usr/bin/env bash
 export MODEL_NAME="models/Diffusion_Transformer/Z-Image"
-export DATASET_NAME="datasets/internal_datasets/"
-export DATASET_META_NAME="datasets/internal_datasets/metadata.json"
+export DATASET_NAME="datasets/X-Fun-Images-Demo"
+export DATASET_META_NAME="datasets/X-Fun-Images-Demo/metadata_add_width_height.json"
 # NCCL_IB_DISABLE=1 and NCCL_P2P_DISABLE=1 are used in multi nodes without RDMA. 
 # export NCCL_IB_DISABLE=1
 # export NCCL_P2P_DISABLE=1
 NCCL_DEBUG=INFO
 
 accelerate launch --mixed_precision="bf16" scripts/z_image/train_grpo_lora.py \
-  --pretrained_model_name_or_path=$MODEL_NAME \
-  --train_data_dir=$DATASET_NAME \
-  --train_data_meta=$DATASET_META_NAME \
+  --pretrained_model_name_or_path="$MODEL_NAME" \
+  --train_data_dir="$DATASET_NAME" \
+  --train_data_meta="$DATASET_META_NAME" \
   --image_sample_size=768 \
   --train_batch_size=1 \
   --gradient_accumulation_steps=1 \
@@ -26,7 +27,6 @@ accelerate launch --mixed_precision="bf16" scripts/z_image/train_grpo_lora.py \
   --mixed_precision="bf16" \
   --adam_weight_decay=1e-4 \
   --adam_epsilon=1e-8 \
-  --vae_mini_batch=1 \
   --max_grad_norm=1 \
   --enable_bucket \
   --uniform_sampling \
@@ -43,4 +43,5 @@ accelerate launch --mixed_precision="bf16" scripts/z_image/train_grpo_lora.py \
   --reward_fn="HPSv3Reward" \
   --reward_fn_kwargs='{"HPSv3Reward": {"checkpoint_path": "models/Diffusion_Transformer/HPSv3/HPSv3.safetensors", "model_name_or_path": "models/Diffusion_Transformer/Qwen2-VL-7B-Instruct"}}' \
   --multi_reward_weights='{"HPSv3Reward": 1}' \
-  --target_name="to_q,to_k,to_v,to_out.0,feed_forward.w1,feed_forward.w2,feed_forward.w3"
+  --target_name="to_q,to_k,to_v,to_out.0,feed_forward.w1,feed_forward.w2,feed_forward.w3" \
+  --save_state

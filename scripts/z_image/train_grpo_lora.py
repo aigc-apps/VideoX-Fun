@@ -18,13 +18,14 @@
 import argparse
 import contextlib
 import gc
-import hashlib
+from collections import Counter
 import inspect
 import logging
 import math
 import os
 import pickle
 import random
+import re
 import shutil
 import sys
 from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Tuple,
@@ -80,7 +81,7 @@ from videox_fun.utils import (add_training_precision_args,
                               configure_training_precision,
                               convert_peft_lora_to_kohya_lora, create_network,
                               create_optimizer, get_image_to_video_latent,
-                              initialize_training_seed, merge_lora,
+                              initialize_training_seed, merge_lora, register_checkpoint_state,
                               save_videos_grid, sde_step_with_logprob,
                               unmerge_lora)
 
@@ -128,6 +129,8 @@ def encode_prompt(
 ) -> List[torch.FloatTensor]:
     if isinstance(prompt, str):
         prompt = [prompt]
+    else:
+        prompt = list(prompt)
 
     for i, prompt_item in enumerate(prompt):
         messages = [
@@ -165,18 +168,24 @@ def encode_prompt(
 
     return embeddings_list
 
-# Fallback implementation if flow_grpo is not available
+# GRPO helper classes and functions
 class PerPromptStatTracker:
-    def __init__(self, global_std=False):
+    def __init__(self, global_std=False, group_size=1):
         self.global_std = global_std
+        self.group_size = group_size
         self.stats = {}
         self.history_prompts = set()
 
     def update(self, prompts, rewards, type='grpo'):
         prompts = np.array(prompts)
         rewards = np.array(rewards, dtype=np.float64)
-        unique = np.unique(prompts)
-        advantages = np.empty_like(rewards) * 0.0
+        unique, counts = np.unique(prompts, return_counts=True)
+        unique = unique[counts >= self.group_size]
+        advantages = np.zeros_like(rewards)
+        if not len(unique):
+            return advantages
+        if self.global_std:
+            global_std = np.std(rewards[np.isin(prompts, unique)], axis=0, keepdims=True) + 1e-4
         for prompt in unique:
             prompt_rewards = rewards[prompts == prompt]
             if prompt not in self.stats:
@@ -188,7 +197,7 @@ class PerPromptStatTracker:
             prompt_rewards = rewards[prompts == prompt]
             mean = np.mean(self.stats[prompt], axis=0, keepdims=True)
             if self.global_std:
-                std = np.std(rewards, axis=0, keepdims=True) + 1e-4
+                std = global_std
             else:
                 std = np.std(self.stats[prompt], axis=0, keepdims=True) + 1e-4
             if type == 'grpo':
@@ -342,31 +351,16 @@ def sample_with_cfg(
         **scheduler_kwargs,
     )
 
+    if len(timesteps) < 2:
+        raise ValueError("GRPO requires at least two inference timesteps")
     if sde_window_size > 0:
-        assert sde_window_range[1] - sde_window_size >= sde_window_range[0], (
-            f"sde_window_range {sde_window_range} 与 sde_window_size {sde_window_size} 不兼容，"
-            f"请保证 range[1] - window_size >= range[0]"
-        )
-        # Draw the window start from the rank-aware generator instead of the process-global
-        # `random` module: with a non device_specific `set_seed(args.seed)` every rank picked
-        # the same window at the same training step, so the whole cluster stacked its rollouts
-        # on one window simultaneously. The window length stays exactly `sde_window_size` on
-        # every rank, so the per-rank backward / gradient-sync counts match.
-        if noise_generator is not None:
-            start = int(torch.randint(
-                sde_window_range[0],
-                sde_window_range[1] - sde_window_size + 1,
-                (1,),
-                generator=noise_generator,
-                device=device,
-            ).item())
-        else:
-            start = random.randint(
-                sde_window_range[0],
-                sde_window_range[1] - sde_window_size
-            )
-        end = start + sde_window_size
-        sde_window = (start, end)
+        lo = max(0, sde_window_range[0])
+        hi = min(len(timesteps) - 1, sde_window_range[1])
+        if lo >= hi:
+            raise ValueError("The SDE window contains no stochastic transitions")
+        sde_window_size = min(sde_window_size, hi - lo)
+        start = torch.randint(lo, hi - sde_window_size + 1, (1,), generator=noise_generator, device=device).item()
+        sde_window = (start, start + sde_window_size)
     else:
         sde_window = (0, len(timesteps) - 1)
 
@@ -442,6 +436,8 @@ def sample_with_cfg(
             all_timesteps.append(t)
 
 
+    if next(vae.parameters()).device != latents.device:
+        vae.to(latents.device)
     _latents = latents.to(vae.dtype).squeeze(2)
     _latents = (_latents / vae.config.scaling_factor) + vae.config.shift_factor
     images = vae.decode(_latents, return_dict=False)[0].float().unsqueeze(2)
@@ -629,34 +625,34 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, a
                 generator = torch.Generator(device=accelerator.device).manual_seed(rank_seed)
                 logger.info(f"Rank {accelerator.process_index} using seed: {rank_seed}")
 
+            height, width = args.fix_sample_size or (args.image_sample_size, args.image_sample_size)
+            height, width = (size // (pipeline.vae_scale_factor * 2) * (pipeline.vae_scale_factor * 2) for size in (height, width))
             n_prompts = len(args.validation_prompts)
-            if accelerator.num_processes > n_prompts:
-                # Fewer prompts than ranks: keep one seed-variant per rank of a single prompt
-                # (the previous behaviour), so the multi-seed view is not lost.
-                prompts_local = [(accelerator.process_index % n_prompts,
-                                  args.validation_prompts[accelerator.process_index % n_prompts])]
+            # Sharded models must run the same number of forwards on every rank.
+            if accelerator.distributed_type.name in ("FSDP", "DEEPSPEED"):
+                num_slots = max(accelerator.num_processes, math.ceil(n_prompts / accelerator.num_processes) * accelerator.num_processes)
             else:
-                # Stride the list by rank: every rank used to loop over the *whole* list with a
-                # rank-distinct seed, which produced num_processes near-duplicates of the same
-                # prompt and re-rendered longer lists num_processes times over.
-                prompts_local = list(enumerate(args.validation_prompts))[accelerator.process_index::accelerator.num_processes]
-            for i, prompt in prompts_local:
+                num_slots = max(accelerator.num_processes, n_prompts)
+            for slot in range(accelerator.process_index, num_slots, accelerator.num_processes):
+                i = slot % n_prompts
+                prompt = args.validation_prompts[i]
                 sample = pipeline(
                     prompt, 
                     negative_prompt = "bad detailed",
-                    height      = args.image_sample_size,
-                    width       = args.image_sample_size,
+                    height      = height,
+                    width       = width,
                     generator   = generator,
-                    guidance_scale = 0 if  "Turbo" in args.pretrained_model_name_or_path else 4.5,
+                    guidance_scale = 0 if "Turbo" in args.pretrained_model_name_or_path else 4.5,
                     num_inference_steps = 8 if  "Turbo" in args.pretrained_model_name_or_path else 25,
                 ).images
-                os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
-                image = sample[0].save(
-                    os.path.join(
-                        args.output_dir, 
-                        f"sample/sample-{global_step}-rank{accelerator.process_index}-image-{i}.jpg"
+                if slot < n_prompts or n_prompts < accelerator.num_processes:
+                    os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
+                    sample[0].save(
+                        os.path.join(
+                            args.output_dir,
+                            f"sample/sample-{global_step}-rank{accelerator.process_index}-image-{i}.jpg"
+                        )
                     )
-                )
 
             del pipeline
             gc.collect()
@@ -664,8 +660,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, a
             torch.cuda.ipc_collect()
             vae.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
             transformer3d.to(accelerator.device)
-            if not args.enable_text_encoder_in_dataloader:
-                text_encoder.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
+            text_encoder.to("cpu" if args.low_vram or args.enable_text_encoder_in_dataloader else accelerator.device, dtype=weight_dtype)
         if is_deepspeed:
             transformer3d.config = origin_config
     except Exception as e:
@@ -675,8 +670,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, a
         print(f"Eval error on rank {accelerator.process_index} with info {e}")
         vae.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
         transformer3d.to(accelerator.device)
-        if not args.enable_text_encoder_in_dataloader:
-            text_encoder.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
+        text_encoder.to("cpu" if args.low_vram or args.enable_text_encoder_in_dataloader else accelerator.device, dtype=weight_dtype)
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
@@ -1192,6 +1186,14 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.num_batches_per_epoch < 1 or args.gradient_accumulation_steps < 1:
+        raise ValueError("GRPO accumulation and collection sizes must be positive")
+    if args.num_image_per_prompt < 1:
+        raise ValueError("--num_image_per_prompt must be positive")
+    if not math.isfinite(args.noise_level) or args.noise_level <= 0:
+        raise ValueError("--noise_level must be positive for GRPO")
+    if args.diffusion_clip and (not math.isfinite(args.diffusion_clip_value) or args.diffusion_clip_value <= 0):
+        raise ValueError("--diffusion_clip_value must be positive")
 
     if args.report_to == "wandb" and args.hub_token is not None:
         raise ValueError(
@@ -1213,7 +1215,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        gradient_accumulation_steps=1,  # Loss scaling is handled by the GRPO loop.
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
         project_config=accelerator_project_config,
@@ -1224,6 +1226,11 @@ def main():
     deepspeed_plugin = accelerator.state.deepspeed_plugin if hasattr(accelerator.state, "deepspeed_plugin") else None
     fsdp_plugin = accelerator.state.fsdp_plugin if hasattr(accelerator.state, "fsdp_plugin") else None
     if deepspeed_plugin is not None:
+        deepspeed_plugin.deepspeed_config["gradient_accumulation_steps"] = 1
+        if deepspeed_plugin.deepspeed_config.get("train_micro_batch_size_per_gpu", "auto") == "auto":
+            deepspeed_plugin.deepspeed_config["train_micro_batch_size_per_gpu"] = args.train_batch_size
+        if deepspeed_plugin.deepspeed_config.get("gradient_clipping", "auto") == "auto":
+            deepspeed_plugin.deepspeed_config["gradient_clipping"] = args.max_grad_norm
         zero_stage = int(deepspeed_plugin.zero_stage)
         fsdp_stage = 0
         print(f"Using DeepSpeed Zero stage: {zero_stage}")
@@ -1291,6 +1298,8 @@ def main():
         sde_rng = None
     index_rng = np.random.default_rng(np.random.PCG64(43))
     print(f"Init rng with seed {args.seed + accelerator.process_index}. Process_index is {accelerator.process_index}")
+    rng_state = {"seed": args.seed}
+    register_checkpoint_state(accelerator, {"latents": torch_rng, "sde": sde_rng}, rng_state)
 
     # Handle the repository creation
     if accelerator.is_main_process:
@@ -1316,9 +1325,18 @@ def main():
 
     # Initialize per-prompt stat tracker for advantage normalization
     if args.per_prompt_stat_tracking:
-        stat_tracker = PerPromptStatTracker(global_std=args.global_std)
+        stat_tracker = PerPromptStatTracker(global_std=args.global_std, group_size=args.num_image_per_prompt)
     else:
         stat_tracker = None
+
+    if args.per_prompt_stat_tracking:
+        global_batch_size = args.train_batch_size * accelerator.num_processes
+        batches_per_group = args.num_image_per_prompt // math.gcd(args.num_image_per_prompt, global_batch_size)
+        if args.num_batches_per_epoch % batches_per_group:
+            raise ValueError(
+                f"--num_batches_per_epoch must be a multiple of {batches_per_group} "
+                "to keep each GRPO group in one collection round."
+            )
 
     # Calculate number of train timesteps based on SDE window
     if args.sde_window_size > 0:
@@ -1357,10 +1375,18 @@ def main():
     # `from_pretrained` So Qwen3ForCausalLM and AutoencoderKL will not enjoy the parameter sharding
     # across multiple gpus and only UNet2DConditionModel will get ZeRO sharded.
     with ContextManagers(deepspeed_zero_init_disabled_context_manager()):
-        # Get Text encoder
-        text_encoder = Qwen3ForCausalLM.from_pretrained(
-            args.pretrained_model_name_or_path, subfolder="text_encoder", torch_dtype=weight_dtype
-        )
+        # This frozen model is not prepared by Accelerator, so every rank must load its weights.
+        fsdp_efficient_loading = fsdp_plugin is not None and getattr(fsdp_plugin, "cpu_ram_efficient_loading", False)
+        if fsdp_efficient_loading:
+            from accelerate.utils import disable_fsdp_ram_efficient_loading, enable_fsdp_ram_efficient_loading
+            disable_fsdp_ram_efficient_loading()
+        try:
+            text_encoder = Qwen3ForCausalLM.from_pretrained(
+                args.pretrained_model_name_or_path, subfolder="text_encoder", torch_dtype=weight_dtype
+            )
+        finally:
+            if fsdp_efficient_loading:
+                enable_fsdp_ram_efficient_loading()
         text_encoder = text_encoder.eval()
         # Get Vae
         vae = AutoencoderKL.from_pretrained(
@@ -1519,7 +1545,9 @@ def main():
                     save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt", **({"peft_lora_alpha": str(args.network_alpha)} if getattr(args, "use_peft_lora", False) else {})})
 
                     with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
+                        position = 0 if resume_epoch != epoch else batch_sampler.sampler._pos_start
+                        pickle.dump([position, resume_epoch], file)
+                        pickle.dump({"consumed_batches": resume_batch}, file)
 
             def load_model_hook(models, input_dir):
                 pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
@@ -1554,7 +1582,9 @@ def main():
                             weights.pop()
 
                     with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
+                        position = 0 if resume_epoch != epoch else batch_sampler.sampler._pos_start
+                        pickle.dump([position, resume_epoch], file)
+                        pickle.dump({"consumed_batches": resume_batch}, file)
 
             def load_model_hook(models, input_dir):
                 pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
@@ -1603,21 +1633,23 @@ def main():
         args.train_data_meta,
         text_drop_ratio=0.0,
     )
+    if args.max_train_samples is not None:
+        train_dataset.dataset = train_dataset.dataset[:args.max_train_samples]
+        train_dataset.length = len(train_dataset.dataset)
 
-    def worker_init_fn(_seed):
-        _seed = _seed * 256
-        def _worker_init_fn(worker_id):
-            print(f"worker_init_fn with {_seed + worker_id}")
-            np.random.seed(_seed + worker_id)
-            random.seed(_seed + worker_id)
-        return _worker_init_fn
+    def worker_init_fn(worker_id):
+        worker_seed = ((args.seed + accelerator.process_index) * 256 + worker_id) % (2**32)
+        print(f"worker_init_fn with {worker_seed}")
+        np.random.seed(worker_seed)
+        random.seed(worker_seed)
     
-    if args.enable_bucket:
+    if args.enable_bucket or args.enable_text_encoder_in_dataloader:
         def collate_fn(examples):
             new_examples = {}
             new_examples["text"] = []
             for example in examples:
                 new_examples["text"].append(example["text"])
+            new_examples["idx"] = [example["idx"] for example in examples]
 
             # Encode prompts when enable_text_encoder_in_dataloader=True
             if args.enable_text_encoder_in_dataloader:
@@ -1650,7 +1682,7 @@ def main():
             collate_fn=collate_fn,
             persistent_workers=True if args.dataloader_num_workers != 0 else False,
             num_workers=args.dataloader_num_workers,
-            worker_init_fn=worker_init_fn(args.seed + accelerator.process_index)
+            worker_init_fn=worker_init_fn
         )
     else:
         # DataLoaders creation:
@@ -1664,21 +1696,30 @@ def main():
             batch_sampler=batch_sampler,
             persistent_workers=True if args.dataloader_num_workers != 0 else False,
             num_workers=args.dataloader_num_workers,
-            worker_init_fn=worker_init_fn(args.seed + accelerator.process_index)
+            worker_init_fn=worker_init_fn
         )
 
     # Scheduler and math around the number of training steps.
     overrode_max_train_steps = False
-    num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
+    num_update_steps_per_epoch = max(1, math.ceil(len(train_dataloader) / args.num_batches_per_epoch))
     if args.max_train_steps is None:
+        # The scheduler is created before prepare(), so use the per-rank loader length.
+        batches_per_rank = len(train_dataloader)
+        if not accelerator.split_batches:
+            if batch_sampler.drop_last:
+                batches_per_rank //= accelerator.num_processes
+            else:
+                batches_per_rank = math.ceil(batches_per_rank / accelerator.num_processes)
+        num_update_steps_per_epoch = max(1, math.ceil(batches_per_rank / args.num_batches_per_epoch))
         args.max_train_steps = args.num_train_epochs * num_update_steps_per_epoch
         overrode_max_train_steps = True
 
+    scheduler_scale = 1 if accelerator.split_batches else accelerator.num_processes
     lr_scheduler = get_scheduler(
         args.lr_scheduler,
         optimizer=optimizer,
-        num_warmup_steps=args.lr_warmup_steps * accelerator.num_processes,
-        num_training_steps=args.max_train_steps * accelerator.num_processes,
+        num_warmup_steps=args.lr_warmup_steps * scheduler_scale,
+        num_training_steps=args.max_train_steps * scheduler_scale,
     )
     # Prepare everything with our `accelerator`.
     if args.use_peft_lora:
@@ -1692,7 +1733,7 @@ def main():
             transformer3d, optimizer, train_dataloader, lr_scheduler
         )
 
-    if fsdp_stage != 0 or zero_stage != 0:
+    if (fsdp_stage or zero_stage) and not args.low_vram and not args.enable_text_encoder_in_dataloader:
         from functools import partial
 
         from videox_fun.dist import set_multi_gpus_devices, shard_model
@@ -1701,13 +1742,12 @@ def main():
 
     # Move text_encode and vae to gpu and cast to weight_dtype
     vae.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
-    transformer3d.to(accelerator.device)
     ref_transformer3d.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
     if not args.enable_text_encoder_in_dataloader:
         text_encoder.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
 
     # We need to recalculate our total training steps as the size of the training dataloader may have changed.
-    num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
+    num_update_steps_per_epoch = max(1, math.ceil(len(train_dataloader) / args.num_batches_per_epoch))
     if overrode_max_train_steps:
         args.max_train_steps = args.num_train_epochs * num_update_steps_per_epoch
     # Afterwards we recalculate our number of training epochs
@@ -1741,6 +1781,7 @@ def main():
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
     global_step = 0
     first_epoch = 0
+    resume_batch = 0
 
     # Potentially load in the weights and states from a previous save
     if args.resume_from_checkpoint == "latest":
@@ -1751,7 +1792,7 @@ def main():
         else:
             # Get the most recent checkpoint
             dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
+            dirs = [d for d in dirs if re.fullmatch(r"checkpoint-\d+", d) and os.path.isdir(os.path.join(args.output_dir, d))]
             dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
             path = dirs[-1] if len(dirs) > 0 else None
 
@@ -1767,17 +1808,31 @@ def main():
             initial_global_step = global_step
 
             pkl_path = os.path.join(os.path.join(args.output_dir, path), "sampler_pos_start.pkl")
+            sampler_progress = None
             if os.path.exists(pkl_path):
                 with open(pkl_path, 'rb') as file:
                     _, first_epoch = pickle.load(file)
+                    try:
+                        sampler_progress = pickle.load(file)
+                    except EOFError:
+                        # Older checkpoints stored the initial epoch instead of
+                        # the epoch at which they were saved.
+                        first_epoch = max(first_epoch, global_step // num_update_steps_per_epoch)
             else:
                 first_epoch = global_step // num_update_steps_per_epoch
             print(f"Load pkl from {pkl_path}. Get first_epoch = {first_epoch}.")
 
             accelerator.print(f"Resuming from checkpoint {path}")
             accelerator.load_state(os.path.join(args.output_dir, path))
+            if rng_state.get("restored"):
+                args.seed = rng_state["seed"]
+            if sampler_progress is not None:
+                resume_batch = sampler_progress["consumed_batches"]
+                batch_sampler.sampler._pos_start = 0
     else:
         initial_global_step = 0
+
+    epoch = resume_epoch = first_epoch
 
     # function for saving/removing
     def save_model(ckpt_file, unwrapped_nw):
@@ -1806,12 +1861,16 @@ def main():
         vae_stream_2 = None
 
     for epoch in range(first_epoch, args.num_train_epochs):
+        if global_step >= args.max_train_steps:
+            break
         train_loss = 0.0
         batch_sampler.sampler.generator = torch.Generator().manual_seed(args.seed + epoch)
         transformer3d.eval()
         all_samples = []
 
-        for step, batch in enumerate(train_dataloader):
+        skip_batches = resume_batch if epoch == first_epoch else 0
+        epoch_dataloader = accelerator.skip_first_batches(train_dataloader, skip_batches) if skip_batches else train_dataloader
+        for step, batch in enumerate(epoch_dataloader, start=skip_batches):
             #################### SAMPLING (eval mode, fixed model params) ####################
             # Data batch sanity check
             if epoch == first_epoch and step == 0:
@@ -1826,10 +1885,10 @@ def main():
                 else:
                     if args.random_hw_adapt:
                         aspect_ratio_sample_size = {key : [x / 512 * args.image_sample_size for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-                        if rng is None:
-                            aspect_ratio_key = np.random.choice(list(aspect_ratio_sample_size.keys()))
-                        else:
-                            aspect_ratio_key = rng.choice(list(aspect_ratio_sample_size.keys()))
+                        # Every sample in a collection round must use the same size,
+                        # including prompt groups that span two mixed batches.
+                        group_rng = np.random.default_rng(args.seed + global_step)
+                        aspect_ratio_key = group_rng.choice(list(aspect_ratio_sample_size))
                         local_sample_size = aspect_ratio_sample_size[aspect_ratio_key]
                         local_sample_size = [int(x / 16) * 16 for x in local_sample_size]
                     else:
@@ -1853,8 +1912,8 @@ def main():
                         text_encoder.to(accelerator.device)
 
                 if args.enable_text_encoder_in_dataloader:
-                    prompt_embeds = batch['prompt_embeds'].to(dtype=weight_dtype, device=accelerator.device)
-                    neg_prompt_embeds = batch['neg_prompt_embeds'].to(dtype=weight_dtype, device=accelerator.device)
+                    prompt_embeds = [embed.to(dtype=weight_dtype, device=accelerator.device) for embed in batch["prompt_embeds"]]
+                    neg_prompt_embeds = [embed.to(dtype=weight_dtype, device=accelerator.device) for embed in batch["neg_prompt_embeds"]] * len(text)
                 else:
                     with torch.no_grad():
                         prompt_embeds = encode_prompt(
@@ -1877,26 +1936,22 @@ def main():
                     text_encoder.to('cpu')
                     torch.cuda.empty_cache()
 
-            # same_latent: seed the initial latent from (epoch, prompt) so every rollout of
-            # the same prompt -- on every rank and step -- draws an identical x_T. Within-group
-            # advantage then reflects only trajectory differences (policy + per-step SDE noise
-            # via sde_rng), not different starting latents. Mirrors GenRL/flow_grpo same_latent.
+            sample_indices = [int(idx) for idx in batch["idx"]]
+            group_ids = [f"{idx}:{tuple(target_shape[1:])}" for idx in sample_indices]
             if args.same_latent:
-                _seed_key = f"{epoch}_{list(text)}".encode("utf-8")
-                _prompt_seed = int.from_bytes(hashlib.md5(_seed_key).digest()[:8], "little") & 0x7FFFFFFF
-                _latent_gen = torch.Generator(device=accelerator.device).manual_seed(_prompt_seed)
-                shared_noise = torch.randn(
-                    target_shape,
-                    device=accelerator.device,
-                    generator=_latent_gen,
-                    dtype=weight_dtype,
-                )
+                # Keep the starting latent fixed per group. Each rollout still draws its own SDE noise.
+                shared_noise = torch.stack([
+                    torch.randn(
+                        target_shape[1:], device=accelerator.device, dtype=weight_dtype,
+                        generator=torch.Generator(accelerator.device).manual_seed(
+                            args.seed + epoch * len(train_dataset) + idx
+                        ),
+                    )
+                    for idx in sample_indices
+                ])
             else:
                 shared_noise = torch.randn(
-                    target_shape, 
-                    device=accelerator.device, 
-                    generator=torch_rng, 
-                    dtype=weight_dtype
+                    target_shape, device=accelerator.device, dtype=weight_dtype, generator=torch_rng
                 )
 
             with torch.no_grad():
@@ -1920,9 +1975,15 @@ def main():
                 )
 
             latents = torch.stack(collected_data["all_latents"], dim=1) 
-            log_probs = torch.stack(collected_data["all_log_probs"], dim=1)  
+            log_probs = torch.stack(collected_data["all_log_probs"], dim=1)
+            num_train_timesteps = log_probs.shape[1]
             timesteps = torch.stack(collected_data["all_timesteps"]).unsqueeze(0).repeat(len(text), 1).to(accelerator.device)
             images = collected_data["images"]
+            if args.low_vram:
+                vae.to("cpu")
+            finite = torch.isfinite(images).all() & torch.isfinite(latents).all() & torch.isfinite(log_probs).all()
+            if not accelerator.gather(finite.reshape(1)).all():
+                raise FloatingPointError("Z-Image GRPO produced non-finite samples or log probabilities")
             
             # Compute rewards (supports multiple reward functions)
             if is_multi_reward:
@@ -1939,6 +2000,10 @@ def main():
                 rewards = loss_fn.get_reward(images, text)
                 individual_rewards = {reward_fn_names[0]: rewards}
             
+            finite = torch.stack([torch.isfinite(value).all() for value in individual_rewards.values()]).all()
+            if not accelerator.gather(finite.reshape(1)).all():
+                raise FloatingPointError("Non-finite Z-Image GRPO reward")
+
             # Save sample images to output_dir for logging
             if step == 0:
                 num_log_samples = min(4, images.shape[0])
@@ -1957,21 +2022,24 @@ def main():
                 "prompt_embeds": collected_data["prompt_embeds"],
                 "negative_prompt_embeds": collected_data["negative_prompt_embeds"],
                 "timesteps": timesteps,
+                "scheduler_timesteps": noise_scheduler.timesteps,
+                "scheduler_sigmas": noise_scheduler.sigmas,
                 "latents": latents[:, :-1],
                 "next_latents": latents[:, 1:],
                 "log_probs": log_probs,
                 "rewards": rewards,
                 "individual_rewards": individual_rewards,
-                "prompts": text,
+                "group_ids": group_ids,
             })
 
             # Only proceed to training when we've collected enough batches
-            if len(all_samples) < args.num_batches_per_epoch:
+            last_batch = accelerator.gradient_state.end_of_dataloader
+            if len(all_samples) < args.num_batches_per_epoch and not last_batch:
                 continue
 
             #################### COLLATE SAMPLES & COMPUTE ADVANTAGES ####################
             # Concatenate all sample batches into one large batch
-            all_prompts_local = [p for s in all_samples for p in s["prompts"]]
+            local_group_ids = [p for s in all_samples for p in s["group_ids"]]
             
             # Collect individual rewards
             all_individual_rewards = {}
@@ -1988,15 +2056,23 @@ def main():
             for fn_name, rewards_tensor in all_individual_rewards.items():
                 gathered_individual_rewards[fn_name] = accelerator.gather(rewards_tensor)
             
-            # Gather prompts
-            gathered_prompts_list = [None] * world_size
+            # Gather GRPO groups in the same rank order as the rewards.
+            gathered_group_ids_list = [None] * world_size
             import torch.distributed as dist
             if dist.is_initialized():
-                dist.all_gather_object(gathered_prompts_list, all_prompts_local)
-                gathered_prompts = [p for sublist in gathered_prompts_list for p in sublist]
+                dist.all_gather_object(gathered_group_ids_list, local_group_ids)
+                gathered_group_ids = [p for sublist in gathered_group_ids_list for p in sublist]
             else:
-                gathered_prompts = all_prompts_local
+                gathered_group_ids = local_group_ids
 
+            if args.per_prompt_stat_tracking and max(Counter(gathered_group_ids).values(), default=0) < args.num_image_per_prompt:
+                logger.warning("Skipping a collection round with no complete GRPO groups.")
+                resume_epoch = epoch + int(last_batch)
+                resume_batch = 0 if last_batch else step + 1
+                all_samples.clear()
+                continue
+
+            gathered_rewards = gathered_individual_rewards[reward_fn_names[0]]
             if accelerator.is_main_process:
                 for fn_name, ind_rewards in gathered_individual_rewards.items():
                     logger.info(f"Epoch {epoch} Batch index {step} - {fn_name}: mean={ind_rewards.mean():.4f}, std={ind_rewards.std():.4f}")
@@ -2005,11 +2081,14 @@ def main():
             if is_multi_reward and stat_tracker is not None:
                 # For multi-reward: compute advantage per reward, then weighted sum
                 advantages_per_reward = {}
+                first_tracker_stats = None
                 for fn_name, gathered_rewards in gathered_individual_rewards.items():
                     gathered_rewards_np = gathered_rewards.cpu().float().numpy()
                     # Use a separate stat_tracker instance per reward (or share with clear)
-                    adv = stat_tracker.update(gathered_prompts, gathered_rewards_np)
+                    adv = stat_tracker.update(gathered_group_ids, gathered_rewards_np)
                     advantages_per_reward[fn_name] = adv
+                    if first_tracker_stats is None:
+                        first_tracker_stats = stat_tracker.get_stats()
                     stat_tracker.clear()  # Clear for next reward
                 
                 # Weighted combination of advantages
@@ -2024,11 +2103,11 @@ def main():
                         advantages_all = advantages_all + weighted_adv
                 
                 if accelerator.is_main_process:
-                    group_size, trained_prompt_num = stat_tracker.get_stats()
+                    group_size, trained_prompt_num = first_tracker_stats
                     # Use first reward for zero_std_ratio calculation
                     first_reward_np = list(gathered_individual_rewards.values())[0].cpu().float().numpy()
                     zero_std_ratio, reward_std_mean = calculate_zero_std_ratio(
-                        gathered_prompts,
+                        gathered_group_ids,
                         {"ori_avg": first_reward_np}
                     )
                     logger.info(f"  Per-prompt stats: group_size={group_size:.2f}, trained_prompts={trained_prompt_num}")
@@ -2056,7 +2135,7 @@ def main():
 
                 advantages_all = torch.as_tensor(advantages_all, device=accelerator.device, dtype=weight_dtype)
                 if world_size > 1:
-                    local_total = len(all_prompts_local)
+                    local_total = len(local_group_ids)
                     advantages_local = advantages_all.reshape(world_size, local_total)[accelerator.process_index]
                 else:
                     advantages_local = advantages_all
@@ -2067,12 +2146,12 @@ def main():
                 gathered_rewards = accelerator.gather(all_rewards)
                 gathered_rewards_np = gathered_rewards.cpu().float().numpy()
 
-                advantages_all = stat_tracker.update(gathered_prompts, gathered_rewards_np)
+                advantages_all = stat_tracker.update(gathered_group_ids, gathered_rewards_np)
 
                 if accelerator.is_main_process:
                     group_size, trained_prompt_num = stat_tracker.get_stats()
                     zero_std_ratio, reward_std_mean = calculate_zero_std_ratio(
-                        gathered_prompts,
+                        gathered_group_ids,
                         {"ori_avg": gathered_rewards_np}
                     )
                     logger.info(f"Epoch {epoch} Step {step}: gathered rewards mean={gathered_rewards.mean():.4f}, std={gathered_rewards.std():.4f}")
@@ -2092,20 +2171,19 @@ def main():
 
                 advantages_all = torch.as_tensor(advantages_all, device=accelerator.device, dtype=weight_dtype)
                 if world_size > 1:
-                    local_total = len(all_prompts_local)
+                    local_total = len(local_group_ids)
                     advantages_local = advantages_all.reshape(world_size, local_total)[accelerator.process_index]
                 else:
                     advantages_local = advantages_all
             else:
-                # No stat_tracker - use global normalization
-                all_rewards = torch.cat([s["rewards"] for s in all_samples], dim=0)
-                gathered_rewards = accelerator.gather(all_rewards)
-                advantages_all_global = (gathered_rewards - gathered_rewards.mean()) / (gathered_rewards.std() + 1e-4)
-                if world_size > 1:
-                    local_total = len(all_prompts_local)
-                    advantages_local = advantages_all_global.reshape(world_size, local_total)[accelerator.process_index]
-                else:
-                    advantages_local = advantages_all_global
+                advantages_all = 0.0
+                for name, reward in gathered_individual_rewards.items():
+                    reward = reward.float()
+                    weight = multi_reward_weights.get(name, 1.0) if is_multi_reward else 1.0
+                    advantages_all = advantages_all + weight * (reward - reward.mean()) / (
+                        reward.std(unbiased=False) + 1e-4
+                    )
+                advantages_local = advantages_all.reshape(world_size, len(local_group_ids))[accelerator.process_index]
 
             # Expand advantages to timestep dimension and assign back to each sample batch
             advantages_local = advantages_local.unsqueeze(1).repeat(1, num_train_timesteps)
@@ -2115,105 +2193,82 @@ def main():
                 s["advantages"] = advantages_local[offset:offset+bs]
                 offset += bs
                 del s["rewards"]
-                del s["prompts"]
+                del s["group_ids"]
                 if "individual_rewards" in s:
                     del s["individual_rewards"]
 
-            # Concatenate all samples into one big dict (tensor fields only)
-            tensor_keys = [k for k in all_samples[0].keys() if isinstance(all_samples[0][k], torch.Tensor)]
-            list_keys = [k for k in all_samples[0].keys() if not isinstance(all_samples[0][k], torch.Tensor)]
-            samples_concat = {}
-            for k in tensor_keys:
-                samples_concat[k] = torch.cat([s[k] for s in all_samples], dim=0)
-            for k in list_keys:
-                samples_concat[k] = [item for s in all_samples for item in s[k]]
-
-            # Also collect prompt_embeds and neg_prompt_embeds for training
-            all_prompt_embeds_flat = []
-            all_neg_prompt_embeds_flat = []
-            for s in all_samples:
-                pe = s["prompt_embeds"]
-                ne = s["negative_prompt_embeds"]
-                if isinstance(pe, list):
-                    all_prompt_embeds_flat.extend(pe)
-                    all_neg_prompt_embeds_flat.extend(ne)
-                else:
-                    all_prompt_embeds_flat.append(pe)
-                    all_neg_prompt_embeds_flat.append(ne)
-
-            # Drop samples whose within-group reward std is 0 (advantage exactly 0)
-            # so they do not dilute the effective gradient.
-            # Mirrors flow_grpo/scripts/train_sd3_fast.py:
-            #   mask = (samples["advantages"].abs().sum(dim=1) != 0)
-            # plus a divisibility fixup so the kept count stays a multiple of
-            # num_batches_per_epoch (the rebatch below uses
-            #   per_batch_size = total // num_batches_per_epoch, so the batch count
-            #   is always num_batches_per_epoch; hence the backward count and the
-            #   gradient_accumulation_steps_total normalization stay accurate).
-            adv_mask = (samples_concat["advantages"].abs().sum(dim=1) != 0)
-            num_batches_ep = args.num_batches_per_epoch
-            true_count = int(adv_mask.sum().item())
-            remainder = true_count % num_batches_ep
-            if true_count == 0 or remainder != 0:
-                false_indices = torch.where(~adv_mask)[0]
-                num_to_change = num_batches_ep - remainder
-                if len(false_indices) >= num_to_change:
-                    perm = torch.randperm(len(false_indices), device=adv_mask.device)[:num_to_change]
-                    adv_mask[false_indices[perm]] = True
-                else:
-                    num_to_change -= len(false_indices)
-                    true_indices = torch.where(adv_mask)[0]
-                    perm = torch.randperm(len(true_indices), device=adv_mask.device)[:num_to_change]
-                    adv_mask[true_indices[perm]] = False
-            num_dropped = int((~adv_mask).sum().item())
-            if num_dropped > 0:
-                adv_mask_list = adv_mask.tolist()
-                for k in tensor_keys:
-                    samples_concat[k] = samples_concat[k][adv_mask]
-                # Note: list_keys (e.g. samples_concat["prompt_embeds"]) are used
-                # neither by the rebatch below (tensor_keys only) nor by the training
-                # forward (which uses all_prompt_embeds_flat), so we skip filtering
-                # them to avoid an IndexError when their length mismatches the mask.
-                all_prompt_embeds_flat = [e for i, e in enumerate(all_prompt_embeds_flat) if adv_mask_list[i]]
-                all_neg_prompt_embeds_flat = [e for i, e in enumerate(all_neg_prompt_embeds_flat) if adv_mask_list[i]]
-                if accelerator.is_main_process:
-                    logger.info(
-                        f"Epoch {epoch}: advantage==0 mask dropped {num_dropped}/{len(adv_mask_list)} samples, "
-                        f"kept {int(adv_mask.sum().item())}"
-                    )
-
-            total_batch_size_collected = samples_concat["timesteps"].shape[0]
-
             #################### TRAINING ####################
-            # Move ref model to GPU for training phase in low_vram mode
+            # Filter and rebatch the collected samples, as in the original Z-Image training loop.
+            num_batches = len(all_samples)
+            tensor_keys = ("timesteps", "latents", "next_latents", "log_probs", "advantages")
+            samples_concat = {key: torch.cat([sample[key] for sample in all_samples], dim=0) for key in tensor_keys}
+            prompt_embeds = [embed for sample in all_samples for embed in sample["prompt_embeds"]]
+            negative_prompt_embeds = [embed for sample in all_samples for embed in sample["negative_prompt_embeds"]]
+            scheduler_timesteps = all_samples[0]["scheduler_timesteps"]
+            scheduler_sigmas = all_samples[0]["scheduler_sigmas"]
+            all_samples = []
+
+            indices = samples_concat["advantages"].ne(0).any(dim=1).nonzero(as_tuple=True)[0]
+            num_valid = indices.numel()
+            # Keep the same number of forwards on every rank. Padding has zero advantage
+            # and therefore contributes neither policy loss nor KL loss.
+            num_kept = max(num_batches, math.ceil(num_valid / num_batches) * num_batches)
+            if num_kept > num_valid:
+                padding = indices[:1].repeat(num_kept - num_valid) if num_valid else indices.new_zeros(num_kept)
+                indices = torch.cat([indices, padding])
+            for key in tensor_keys:
+                samples_concat[key] = samples_concat[key][indices]
+            samples_concat["advantages"][num_valid:] = 0
+            indices = indices.tolist()
+            prompt_embeds = [prompt_embeds[i] for i in indices]
+            negative_prompt_embeds = [negative_prompt_embeds[i] for i in indices]
+
+            per_batch_size = num_kept // num_batches
+            for batch_idx in range(num_batches):
+                batch_slice = slice(batch_idx * per_batch_size, (batch_idx + 1) * per_batch_size)
+                sample = {key: samples_concat[key][batch_slice] for key in tensor_keys}
+                sample["prompt_embeds"] = prompt_embeds[batch_slice]
+                sample["negative_prompt_embeds"] = negative_prompt_embeds[batch_slice]
+                sample["scheduler_timesteps"] = scheduler_timesteps
+                sample["scheduler_sigmas"] = scheduler_sigmas
+                all_samples.append(sample)
+            del sample, samples_concat, prompt_embeds, negative_prompt_embeds
+
+            total_active_steps = num_train_timesteps * len(all_samples)
+            gradient_accumulation_steps_total = max(
+                1, min(total_active_steps, args.gradient_accumulation_steps * total_active_steps // 2)
+            )
+            # DDP averages rank gradients, so normalize by the mean valid count across ranks.
+            valid_counts = torch.stack([sample["advantages"].ne(0).sum(dim=0).float() for sample in all_samples])
+            valid_counts = accelerator.reduce(valid_counts, reduction="mean")
+            active_counts = valid_counts.flatten().tolist()
+            if not any(active_counts):
+                logger.warning("Skipping a collection round with zero advantages.")
+                resume_epoch = epoch + int(last_batch)
+                resume_batch = 0 if last_batch else step + 1
+                all_samples.clear()
+                continue
+            valid_counts = valid_counts.clamp_min(1 / world_size)
             if args.low_vram and args.grpo_beta > 0:
                 ref_transformer3d.to(accelerator.device)
-
-            gradient_accumulation_steps_total = (args.gradient_accumulation_steps * num_train_timesteps * args.num_batches_per_epoch) // 2
-        
-            # Rebatch: split the big concatenated samples back into smaller batches for training
-            per_batch_size = total_batch_size_collected // args.num_batches_per_epoch
-            samples_batched = []
-            for bi in range(args.num_batches_per_epoch):
-                batch_slice = slice(bi * per_batch_size, (bi + 1) * per_batch_size)
-                one_batch = {k: samples_concat[k][batch_slice] for k in tensor_keys}
-                samples_batched.append(one_batch)
-
             transformer3d.train()
             info = {"approx_kl": [], "clipfrac": [], "policy_loss": [], "kl_loss": [], "loss": []}
-            for batch_idx, sample in enumerate(samples_batched):
-                # Get corresponding prompt_embeds for this sub-batch
-                sub_prompt_embeds = all_prompt_embeds_flat[batch_idx * per_batch_size:(batch_idx + 1) * per_batch_size]
-                sub_neg_prompt_embeds = all_neg_prompt_embeds_flat[batch_idx * per_batch_size:(batch_idx + 1) * per_batch_size]
+            finite_loss = torch.ones((), device=accelerator.device, dtype=torch.bool)
+            for batch_idx, sample in enumerate(all_samples):
+                noise_scheduler.timesteps = sample["scheduler_timesteps"]
+                noise_scheduler.sigmas = sample["scheduler_sigmas"]
+                sub_prompt_embeds = sample["prompt_embeds"]
+                sub_neg_prompt_embeds = sample["negative_prompt_embeds"]
 
                 for j in range(num_train_timesteps):
-                    # Manual gradient accumulation: sync every gradient_accumulation_steps_total steps
                     flat_step = batch_idx * num_train_timesteps + j
-                    should_sync = (flat_step + 1) % gradient_accumulation_steps_total == 0
-
-                    # Disable gradient sync for accumulation steps, enable for sync steps
-                    context = contextlib.nullcontext if should_sync else accelerator.no_sync
-                    with context(transformer3d) if not should_sync else contextlib.nullcontext():
+                    window_start = flat_step // gradient_accumulation_steps_total * gradient_accumulation_steps_total
+                    accumulation_size = min(gradient_accumulation_steps_total, total_active_steps - window_start)
+                    should_sync = flat_step + 1 == window_start + accumulation_size
+                    if not any(active_counts[window_start:window_start + accumulation_size]):
+                        continue
+                    context = contextlib.nullcontext() if should_sync or args.use_deepspeed else accelerator.no_sync(transformer3d)
+                    with context:
                         log_prob, prev_sample_mean, std_dev_t, sqrt_dt, ref_prev_sample_mean = compute_log_prob(
                             model=transformer3d,
                             vae=vae,
@@ -2245,8 +2300,8 @@ def main():
                             1.0 - args.clip_range,
                             1.0 + args.clip_range,
                         )
-                        policy_loss = torch.mean(torch.maximum(unclipped_loss, clipped_loss))
-                        policy_loss = policy_loss / gradient_accumulation_steps_total
+                        policy_loss = torch.maximum(unclipped_loss, clipped_loss).sum() / valid_counts[batch_idx, j]
+                        policy_loss = policy_loss / accumulation_size
 
                         if args.grpo_beta > 0 and ref_prev_sample_mean is not None:
                             # Per-step Gaussian KL between the policy and reference SDE transitions.
@@ -2261,9 +2316,9 @@ def main():
                             # drops the (-dt) factor and contradicts its own log_prob -- do not copy.)
                             # Latent is 5-D (B,C,1,H,W) -> average over dim=(1,2,3,4); std_dev_t and
                             # sqrt_dt are (B,1,1,1,1) and squeeze to match the (B,) numerator.
-                            kl_loss = ((prev_sample_mean - ref_prev_sample_mean) ** 2).mean(dim=(1,2,3,4)) / (2 * (std_dev_t * sqrt_dt).squeeze() ** 2 + 1e-8)
-                            kl_loss = torch.mean(kl_loss)
-                            kl_loss = kl_loss / gradient_accumulation_steps_total
+                            kl_per_sample = ((prev_sample_mean - ref_prev_sample_mean) ** 2).mean(dim=(1,2,3,4)) / (2 * (std_dev_t * sqrt_dt).reshape(-1) ** 2 + 1e-8)
+                            valid_mask = (adv.abs() > 0).to(kl_per_sample.dtype)
+                            kl_loss = (kl_per_sample * valid_mask).sum() / valid_counts[batch_idx, j] / accumulation_size
                             loss = policy_loss + args.grpo_beta * kl_loss
                         else:
                             kl_loss = torch.tensor(0.0, device=accelerator.device)
@@ -2277,13 +2332,23 @@ def main():
                         info["kl_loss"].append(kl_loss)
                         info["loss"].append(loss)
 
-                        accelerator.backward(loss)
-                        train_loss += loss.detach().item() * gradient_accumulation_steps_total
+                        finite_loss.logical_and_(torch.isfinite(loss.detach()))
+                        if should_sync:
+                            if not accelerator.gather(finite_loss.reshape(1)).all():
+                                raise FloatingPointError("Non-finite Z-Image GRPO loss")
+                            finite_loss.fill_(True)
+                        if args.use_deepspeed:
+                            transformer3d.set_gradient_accumulation_boundary(should_sync)
+                            transformer3d.backward(loss, scale_wrt_gas=False)
+                            transformer3d.step()
+                        else:
+                            accelerator.backward(loss)
+                        train_loss += loss.detach().item() * accumulation_size
 
                     if should_sync:
-                        accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
+                        if not args.use_deepspeed:
+                            accelerator.clip_grad_norm_(transformer3d.parameters(), args.max_grad_norm)
                         optimizer.step()
-                        lr_scheduler.step()
                         optimizer.zero_grad()
 
                         info_log = {k: torch.mean(torch.stack([v.float() if isinstance(v, torch.Tensor) else torch.tensor(v) for v in vals])) for k, vals in info.items() if vals}
@@ -2307,6 +2372,7 @@ def main():
                         train_loss = 0.0
                         info = {"approx_kl": [], "clipfrac": [], "policy_loss": [], "kl_loss": [], "loss": []}
 
+            lr_scheduler.step()
             transformer3d.eval()
 
             # Move ref model back to CPU after training phase in low_vram mode
@@ -2317,11 +2383,14 @@ def main():
             # Update progress and global_step
             progress_bar.update(1)
             global_step += 1
+            resume_epoch = epoch + int(last_batch)
+            resume_batch = 0 if last_batch else step + 1
 
             # Reset sample buffer for next collection round
             all_samples = []
+            del sample
 
-            if global_step % args.checkpointing_steps == 0:
+            if args.checkpointing_steps > 0 and global_step % args.checkpointing_steps == 0:
                 if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or (args.save_state and accelerator.num_processes > 1):
                     if args.checkpoints_total_limit is not None:
                         checkpoints = os.listdir(args.output_dir)
@@ -2365,7 +2434,7 @@ def main():
                         torch.cuda.empty_cache()
                         torch.cuda.ipc_collect()
 
-            if args.validation_prompts is not None and global_step % args.validation_steps == 0:
+            if args.validation_prompts and args.validation_steps and global_step % args.validation_steps == 0:
                 with progress_bar.paused():
                     log_validation(
                         vae,
@@ -2382,7 +2451,7 @@ def main():
             if global_step >= args.max_train_steps:
                 break
 
-        if args.validation_prompts is not None and epoch % args.validation_epochs == 0:
+        if args.validation_prompts and args.validation_epochs and epoch % args.validation_epochs == 0:
             with progress_bar.paused():
                 log_validation(
                     vae,
@@ -2406,7 +2475,11 @@ def main():
 
     # Create the pipeline using the trained modules and save it.
     accelerator.wait_for_everyone()
-    if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or (args.save_state and accelerator.num_processes > 1):
+    if (((args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or
+            (args.save_state and accelerator.num_processes > 1)) and
+            (global_step != 0 or not os.path.exists(os.path.join(
+                args.output_dir, "checkpoint-0" if args.save_state else "checkpoint-0.safetensors"
+            )))):
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
