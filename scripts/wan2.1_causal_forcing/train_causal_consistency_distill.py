@@ -1280,15 +1280,6 @@ def main():
     # Move the frozen teacher / EMA copies to the same device as the generator.
     # They are never wrapped by accelerator.prepare(), so we keep them in
     # inference mode on the local device only.
-    # DO NOT pass dtype=weight_dtype here — we deliberately keep both modules
-    # in fp32 to match the generator's master-weight precision:
-    #   * Teacher's forward is autocast to bf16 anyway, so fp32 storage is
-    #     just a parity/precision-safety choice (extra ~5GB on 1.3B is fine
-    #     on a GB200).
-    #   * EMA polyak update below (`v.mul_(decay).add_(..., alpha=1-decay)`)
-    #     runs in v.dtype. With decay=0.99 the (1-decay)*delta term has
-    #     magnitude ~LR*grad*0.01 ~ 1e-8, which underflows in bf16. EMA MUST
-    #     be fp32 or the consistency target stops tracking the live generator.
     teacher_transformer3d.to(accelerator.device)
     if ema_transformer3d is not None and not isinstance(ema_transformer3d, FSDP):
         # The FSDP-wrapped EMA copy already lives on-device as fp32 shards.

@@ -60,17 +60,6 @@ import triton.language as tl
 #      its fp32 oracle tests must not be forced to bf16 (output identical when v IS bf16).
 # Everything else between the BEGIN/END markers is byte-identical to upstream. Our own backward
 # (`_attn_bwd_*_varlen`) is untouched by this block: it supplies the forward only.
-
-# BLOCK_M / BLOCK_N are fixed at 64 because they are structural, not tunable:
-# the kernel indexes the top-k list per BLOCK_M q-tile and addresses keys as
-# kv_idx * BLOCK_N, so both must match the granularity q2k_index and
-# variable_block_sizes were built at.
-#
-# num_stages / num_warps ARE free, and the previous {3, 4, 7} was inherited from
-# the upstream tutorial rather than tuned here. It skips 5 and 6; on Blackwell
-# (sm_121) the optimum is num_stages=5, so the search could not reach it. Both
-# block paths independently select 5 once it is available. Autotune still picks
-# per architecture, so other GPUs re-tune rather than inheriting this choice.
 configs = [
     triton.Config({'BLOCK_M': BM, 'BLOCK_N': BN}, num_stages=s, num_warps=w) \
     for BM in [64]\
