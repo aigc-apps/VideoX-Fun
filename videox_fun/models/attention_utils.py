@@ -590,9 +590,6 @@ class RoLASparseAttention(nn.Module):
 
 # Logical tile geometries keyed by tile volume -- the official VSA_H3_TILE_SHAPES. 64 is what the
 # official defaults actually select for the checkpoints this repo runs: the Wan backend's
-# VSA_TILE_SIZE is (4,4,4), and both released FastH3 inference contracts pin "vsa_tile_size": 64.
-# (256/(4,8,8) is the H3 backend's *code* default, aimed at the Blackwell CuTe fastpath.) 128 and
-# 256 stay selectable and reach the same 64-block kernel through the route-A expansion below.
 _H3_TILE_SHAPES = {64: (4, 4, 4), 128: (4, 4, 8), 256: (4, 8, 8)}
 _H3_TILE_ELEMS = 64
 # Physical block size the Triton kernels are instantiated at: a logical tile of N elems is N // 64
