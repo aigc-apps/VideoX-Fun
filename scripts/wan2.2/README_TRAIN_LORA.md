@@ -736,6 +736,8 @@ NCCL_DEBUG=INFO
 | `lora_high_weight` | High-noise model LoRA weight strength (dual-Transformer models only) | 0.55 |
 | `save_path` | Path to save generated videos | `samples/wan-videos-i2v` or `samples/wan-videos-t2v` |
 
+The T2V and I2V examples below use the quick-start checkpoint at `<output_dir>/checkpoint-<step>.safetensors`. If training saved its state with `--save_state`, use `<output_dir>/checkpoint-<step>/lora_diffusion_pytorch_model.safetensors`. Leave either path as `None` to use the base weights for that stage.
+
 **Memory Management Modes**:
 
 | Mode | Description | Memory Usage |
@@ -762,10 +764,10 @@ Modify `examples/wan2.2/predict_t2v.py` according to your needs. For first-time 
 GPU_memory_mode = "sequential_cpu_offload"
 # Based on actual model path
 model_name = "models/Diffusion_Transformer/Wan2.2-T2V-A14B"  
-# Path to trained low-noise weights, e.g., "output_dir_wan2.2_lora/checkpoint-xxx/diffusion_pytorch_model.safetensors"
-transformer_path = None  
-# Path to trained high-noise weights (if trained dual-Transformer)
-transformer_high_path = None  
+# Low-noise LoRA. Replace <step> with the checkpoint step.
+lora_path = "output_dir_wan2.2_lora/checkpoint-<step>.safetensors"
+# Set this only if you trained a separate high-noise LoRA.
+lora_high_path = None
 # Write based on generated content
 prompt = "A brown dog shaking its head, sitting on a light-colored sofa in a cozy room. Behind the dog, there is a framed painting on a shelf, surrounded by pink flowers. The soft, warm lighting in the room creates a comfortable atmosphere."  
 # ...
@@ -786,10 +788,10 @@ Modify `examples/wan2.2/predict_i2v.py` according to your needs. For first-time 
 GPU_memory_mode = "sequential_cpu_offload"
 # Based on actual model path
 model_name = "models/Diffusion_Transformer/Wan2.2-I2V-A14B"  
-# Path to trained low-noise weights, e.g., "output_dir_wan2.2_lora/checkpoint-xxx/diffusion_pytorch_model.safetensors"
-transformer_path = None  
-# Path to trained high-noise weights
-transformer_high_path = None  
+# Low-noise LoRA. Replace <step> with the checkpoint step.
+lora_path = "output_dir_wan2.2_lora/checkpoint-<step>.safetensors"
+# Set this only if you trained a separate high-noise LoRA.
+lora_high_path = None
 # Starting image for image-to-video
 validation_image_start = "asset/1.png"
 # Write based on generated content

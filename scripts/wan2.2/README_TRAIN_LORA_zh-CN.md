@@ -736,6 +736,8 @@ NCCL_DEBUG=INFO
 | `lora_high_weight` | 高噪声模型 LoRA 权重强度（仅双Transformer模型） | 0.55 |
 | `save_path` | 生成视频保存路径 | `samples/wan-videos-i2v` 或 `samples/wan-videos-t2v` |
 
+下方的文生视频和图生视频示例使用快速入门保存的 `<output_dir>/checkpoint-<step>.safetensors`。如果训练时启用了 `--save_state`，请使用 `<output_dir>/checkpoint-<step>/lora_diffusion_pytorch_model.safetensors`。某个阶段没有对应的 LoRA 时，将该阶段的路径保留为 `None`。
+
 **显存管理模式说明**：
 
 | 模式 | 说明 | 显存占用 |
@@ -762,10 +764,10 @@ python examples/wan2.2/predict_t2v.py
 GPU_memory_mode = "sequential_cpu_offload"
 # 根据实际模型路径
 model_name = "models/Diffusion_Transformer/Wan2.2-T2V-A14B"  
-# 训练好的低噪声权重路径，如 "output_dir_wan2.2_lora/checkpoint-xxx/diffusion_pytorch_model.safetensors"
-transformer_path = None  
-# 训练好的高噪声权重路径（如果训练了双Transformer）
-transformer_high_path = None  
+# 低噪声 LoRA，将 <step> 替换为检查点的步数
+lora_path = "output_dir_wan2.2_lora/checkpoint-<step>.safetensors"
+# 仅在单独训练过高噪声 LoRA 时填写对应路径
+lora_high_path = None
 # 根据生成内容编写
 prompt = "A brown dog shaking its head, sitting on a light-colored sofa in a cozy room. Behind the dog, there's a framed painting on a shelf, surrounded by pink flowers. The soft, warm lighting in the room creates a comfortable atmosphere."  
 # ...
@@ -786,10 +788,10 @@ python examples/wan2.2/predict_i2v.py
 GPU_memory_mode = "sequential_cpu_offload"
 # 根据实际模型路径
 model_name = "models/Diffusion_Transformer/Wan2.2-I2V-A14B"  
-# 训练好的低噪声权重路径，如 "output_dir_wan2.2_lora/checkpoint-xxx/diffusion_pytorch_model.safetensors"
-transformer_path = None  
-# 训练好的高噪声权重路径
-transformer_high_path = None  
+# 低噪声 LoRA，将 <step> 替换为检查点的步数
+lora_path = "output_dir_wan2.2_lora/checkpoint-<step>.safetensors"
+# 仅在单独训练过高噪声 LoRA 时填写对应路径
+lora_high_path = None
 # 图生视频的起始图像
 validation_image_start = "asset/1.png"
 # 根据生成内容编写
