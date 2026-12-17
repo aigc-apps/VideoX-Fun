@@ -21,6 +21,7 @@ This document provides a complete workflow for full parameter training of MiniMa
   - [3.5 Training with DeepSpeed-Zero-2](#35-training-with-deepspeed-zero-2)
   - [3.6 Training Without DeepSpeed or FSDP](#36-training-without-deepspeed-or-fsdp)
   - [3.7 Multi-Machine Distributed Training](#37-multi-machine-distributed-training)
+  - [3.8 Mixed Precision and Checkpoint Resume](#38-mixed-precision-and-checkpoint-resume)
 - [4. Inference Testing](#4-inference-testing)
   - [4.1 Inference Parameters](#41-inference-parameters)
   - [4.2 Single GPU Inference](#42-single-gpu-inference)
@@ -281,6 +282,23 @@ accelerate launch --mixed_precision="bf16" --use_fsdp --fsdp_auto_wrap_policy TR
 | `--validation_prompts` | Prompts used during validation | `"A man in a blue blazer..."` |
 
 
+### Setting a Lower Learning Rate for Selected Modules
+
+Use `--trainable_modules_low_learning_rate` to match substrings in parameter names. Set the learning rate for those parameters with `--low_learning_rate`.
+
+```bash
+--learning_rate 1e-5 \
+--trainable_modules "." \
+--trainable_modules_low_learning_rate "audio_proj" "video_proj" \
+--low_learning_rate 2e-6
+```
+
+Check the example names against your model. The lower-rate group takes precedence when both rules match. If you omit `--low_learning_rate`, the group uses half the main learning rate. The trainer warns if an explicit lower rate matches no trainable parameters.
+
+With `--scale_lr`, the generator’s lower rate scales with gradient accumulation, per-device batch size and process count. The distillation critic keeps its own learning rate. A learning rate of zero still computes gradients.
+
+Keep the same module selection and parameter groups when resuming. Changing them can invalidate optimizer state. Restoring the optimizer and scheduler may also restore the saved learning rates.
+
 ### 3.4 Training Validation
 
 You can configure validation parameters to periodically generate test videos during training, allowing you to monitor training progress and model quality.
@@ -489,6 +507,18 @@ NCCL_DEBUG=INFO
 
 - **Data Synchronization**: All machines must be able to access the same data paths (NFS/shared storage)
 
+### 3.8 Mixed Precision and Checkpoint Resume
+
+Importing `videox_fun` installs the training precision handlers. In BF16 or FP16 mixed precision, standard distributed training and FSDP2 keep FP32 master parameters for trainable weights. FSDP1 and DeepSpeed manage their own master parameters. The forward pass still uses mixed precision. Optimizer state is usually FP32. Check startup logs and parameter types for your Accelerate and PyTorch versions, especially with FSDP1. FP32 master weights and optimizer state increase memory use without enabling CPU offload.
+
+MiniMax-H3 retains layers stored in FP32 in the original checkpoint. Restoring older BF16 weights as FP32 cannot recover the lost bits. During validation, avoid casting the whole training model to BF16 or FP16. Frozen encoders and standalone inference models may use the precision they require.
+
+Use `--resume_from_checkpoint checkpoint-N` to restore training. LoRA exports store floating-point weights in FP32. When an export can restore all trainable parameters and persistent buffers exactly, the trainer reuses it. Otherwise it also saves `training_trainable_model_0.safetensors`. Older LoRA or PDD checkpoints without this file require an unambiguous mapping for every trainable parameter.
+
+The FSDP1 compatibility patch for sharded optimizer restore falls back to Accelerate when the required interfaces are unavailable. The versions tested on PyTorch 2.13.0 were Accelerate 0.25.0, 0.34.2, 1.3.0, 1.7.0 and 1.15.0. CPU offload has a separate compatibility check.
+
+Single-process, FSDP and DeepSpeed runs stage native Accelerate state in a sibling directory and publish it after checking the available shards. Multi-component checkpoints are published together. Replacement keeps a recoverable temporary backup and needs no extra manifest for restore. `save_on_each_node` and standard multi-GPU DDP use native Accelerate saves. With `--checkpoints_total_limit`, trainers using `save_state` prune old checkpoints after the new one is saved.
+
 ## 4. Inference Testing
 
 ### 4.1 Inference Parameters
@@ -530,6 +560,8 @@ NCCL_DEBUG=INFO
 | `model_cpu_offload_and_qfloat8` | CPU offload + FP8 quantization | Medium-Low |
 | `model_group_offload` | Layer group offload between CPU/CUDA | Low |
 | `sequential_cpu_offload` | Offload each layer individually (slowest) | Lowest |
+| `text_encoder_offload` | Keep the Transformer on the GPU and offload the text encoder | Medium |
+| `text_encoder_offload_and_qfloat8` | Keep the FP8 Transformer on the GPU and offload the text encoder | Medium-low |
 
 > 💡 The transformer alone is 61.7 GB in bfloat16 and the Qwen3-VL conditioner is another 62.1 GB, so a single 80 GB card needs `model_cpu_offload` or `model_group_offload`.
 
@@ -579,7 +611,8 @@ ring_degree = 1     # Sequence dimension parallelization
 **Configuration Principles**:
 - `ulysses_degree` must evenly divide the model's number of heads
 - `ring_degree` splits on sequence dimension, affecting communication overhead; avoid using it when heads can be divided
-- Multi-GPU runs through the xfuser sequence-parallel path and is **incompatible with the `*cpu_offload*` memory modes** (accelerate offload hooks own a single device); use `model_full_load` / `model_full_load_and_qfloat8` across GPUs there, with `fsdp_dit` / `fsdp_text_encoder` to save memory
+- With `fsdp_dit = True` and `fsdp_text_encoder = True`, start with `model_full_load` or `model_full_load_and_qfloat8`. For CPU offload without quantization, choose `model_cpu_offload` or `sequential_cpu_offload`. FSDP manages the Transformer and text encoder shards. The pipeline offloads the video and audio VAEs separately.
+- For a sharded FP8 Transformer, use `model_full_load_and_qfloat8` to keep the shards on the GPUs. `model_cpu_offload_and_qfloat8` does not enable FSDP CPU offload for those shards.
 
 **Example Configurations**:
 

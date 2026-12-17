@@ -19,14 +19,11 @@ import argparse
 import contextlib
 import gc
 from collections import Counter
-import inspect
 import logging
 import math
 import os
-import pickle
 import random
 import re
-import shutil
 import sys
 from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Tuple,
                     Union)
@@ -35,7 +32,6 @@ import accelerate
 import diffusers
 import numpy as np
 import torch
-import torch.nn.functional as F
 import torch.utils.checkpoint
 import transformers
 from accelerate import Accelerator
@@ -50,7 +46,6 @@ from diffusers.training_utils import (EMAModel,
 from diffusers.utils import check_min_version, deprecate, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
 from omegaconf import OmegaConf
-from packaging import version
 from torch.utils.data import BatchSampler, RandomSampler
 from torch.utils.tensorboard import SummaryWriter
 from tqdm.auto import tqdm
@@ -64,6 +59,7 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
+
 from videox_fun.data.bucket_sampler import ASPECT_RATIO_512, RandomSampler
 from videox_fun.data.dataset_image_video import TextDataset
 from videox_fun.dist import set_multi_gpus_devices, shard_model
@@ -76,37 +72,23 @@ from videox_fun.models import (AutoencoderKL, AutoTokenizer,
                                ZImageTransformer2DModel)
 from videox_fun.pipeline import ZImagePipeline
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup,
+                              compute_grpo_loss, masked_mean,
                               DiscreteSampling, PauseAwareTqdm,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision,
                               convert_peft_lora_to_kohya_lora, create_network,
                               create_optimizer, get_image_to_video_latent,
                               initialize_training_seed, merge_lora, register_checkpoint_state,
+                              retrieve_timesteps,
                               save_videos_grid, sde_step_with_logprob,
-                              unmerge_lora)
+                              unmerge_lora,
+                              register_checkpoint_hooks,
+                              save_checkpoint,
+                              resume_from_checkpoint)
 
 if is_wandb_available():
     import wandb
-
-def filter_kwargs(cls, kwargs):
-    import inspect
-    sig = inspect.signature(cls.__init__)
-    valid_params = set(sig.parameters.keys()) - {'self', 'cls'}
-    filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-    return filtered_kwargs
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
-
-def generate_timestep_with_lognorm(low, high, shape, device="cpu", generator=None):
-    u = torch.normal(mean=0.0, std=1.0, size=shape, device=device, generator=generator)
-    t = 1 / (1 + torch.exp(-u)) * (high - low) + low
-    return torch.clip(t.to(torch.int32), low, high - 1)
 
 def calculate_shift(
     image_seq_len,
@@ -234,65 +216,6 @@ def calculate_zero_std_ratio(prompts, gathered_rewards):
     zero_std_count = np.count_nonzero(prompt_std_devs == 0)
     zero_std_ratio = zero_std_count / len(prompt_std_devs)
     return zero_std_ratio, prompt_std_devs.mean()
-
-# Copied from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion.retrieve_timesteps
-def retrieve_timesteps(
-    scheduler,
-    num_inference_steps: Optional[int] = None,
-    device: Optional[Union[str, torch.device]] = None,
-    timesteps: Optional[List[int]] = None,
-    sigmas: Optional[List[float]] = None,
-    **kwargs,
-):
-    r"""
-    Calls the scheduler's `set_timesteps` method and retrieves timesteps from the scheduler after the call. Handles
-    custom timesteps. Any kwargs will be supplied to `scheduler.set_timesteps`.
-
-    Args:
-        scheduler (`SchedulerMixin`):
-            The scheduler to get timesteps from.
-        num_inference_steps (`int`):
-            The number of diffusion steps used when generating samples with a pre-trained model. If used, `timesteps`
-            must be `None`.
-        device (`str` or `torch.device`, *optional*):
-            The device to which the timesteps should be moved to. If `None`, the timesteps are not moved.
-        timesteps (`List[int]`, *optional*):
-            Custom timesteps used to override the timestep spacing strategy of the scheduler. If `timesteps` is passed,
-            `num_inference_steps` and `sigmas` must be `None`.
-        sigmas (`List[float]`, *optional*):
-            Custom sigmas used to override the timestep spacing strategy of the scheduler. If `sigmas` is passed,
-            `num_inference_steps` and `timesteps` must be `None`.
-
-    Returns:
-        `Tuple[torch.Tensor, int]`: A tuple where the first element is the timestep schedule from the scheduler and the
-        second element is the number of inference steps.
-    """
-    if timesteps is not None and sigmas is not None:
-        raise ValueError("Only one of `timesteps` or `sigmas` can be passed. Please choose one to set custom values")
-    if timesteps is not None:
-        accepts_timesteps = "timesteps" in set(inspect.signature(scheduler.set_timesteps).parameters.keys())
-        if not accepts_timesteps:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" timestep schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(timesteps=timesteps, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-        num_inference_steps = len(timesteps)
-    elif sigmas is not None:
-        accept_sigmas = "sigmas" in set(inspect.signature(scheduler.set_timesteps).parameters.keys())
-        if not accept_sigmas:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" sigmas schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(sigmas=sigmas, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-        num_inference_steps = len(timesteps)
-    else:
-        scheduler.set_timesteps(num_inference_steps, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-    return timesteps, num_inference_steps
 
 @torch.no_grad()
 def sample_with_cfg(
@@ -1522,80 +1445,14 @@ def main():
         print(f"missing keys: {len(m)}, unexpected keys: {len(u)}")
         assert len(u) == 0
 
-    # `accelerate` 0.16.0 will have better support for customized saving
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model.safetensors")
-                    if args.use_peft_lora:
-                        network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(models[-1]), accelerate_state_dict)
-                        network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                        safetensor_kohya_format_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors")
-                        save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                    else:
-                        network_state_dict = {}
-                        for key in accelerate_state_dict:
-                            if "network" in key:
-                                network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key]
-                    network_state_dict = {k: v.float() if v.is_floating_point() else v for k, v in network_state_dict.items()}
-                    save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt", **({"peft_lora_alpha": str(args.network_alpha)} if getattr(args, "use_peft_lora", False) else {})})
+    def get_progress():
+        position = 0 if resume_epoch != epoch else batch_sampler.sampler._pos_start
+        return position, resume_epoch, {"consumed_batches": resume_batch}
 
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        position = 0 if resume_epoch != epoch else batch_sampler.sampler._pos_start
-                        pickle.dump([position, resume_epoch], file)
-                        pickle.dump({"consumed_batches": resume_batch}, file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model.safetensors")
-                    if args.use_peft_lora:
-                        network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(models[-1]), accelerate_state_dict)
-                        network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                        safetensor_kohya_format_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors")
-                        save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                    else:
-                        network_state_dict = {}
-                        for key in accelerate_state_dict:
-                            if "network" in key:
-                                network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key]
-                    network_state_dict = {k: v.float() if v.is_floating_point() else v for k, v in network_state_dict.items()}
-                    save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt", **({"peft_lora_alpha": str(args.network_alpha)} if getattr(args, "use_peft_lora", False) else {})})
-
-                    if not args.use_deepspeed:
-                        for _ in range(len(weights)):
-                            weights.pop()
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        position = 0 if resume_epoch != epoch else batch_sampler.sampler._pos_start
-                        pickle.dump([position, resume_epoch], file)
-                        pickle.dump({"consumed_batches": resume_batch}, file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, sampler=lambda: batch_sampler.sampler, get_progress=get_progress,
+        is_lora=True, sharded=fsdp_stage != 0 or zero_stage == 3,
+    )
 
     if args.gradient_checkpointing:
         transformer3d.enable_gradient_checkpointing()
@@ -1645,27 +1502,25 @@ def main():
     
     if args.enable_bucket or args.enable_text_encoder_in_dataloader:
         def collate_fn(examples):
-            new_examples = {}
-            new_examples["text"] = []
-            for example in examples:
-                new_examples["text"].append(example["text"])
+            new_examples = {"text": [example["text"] for example in examples]}
+
             new_examples["idx"] = [example["idx"] for example in examples]
 
-            # Encode prompts when enable_text_encoder_in_dataloader=True
             if args.enable_text_encoder_in_dataloader:
                 prompt_embeds = encode_prompt(
-                    new_examples['text'], device="cpu",
-                    text_encoder=text_encoder, 
-                    tokenizer=tokenizer,
+                    new_examples["text"], device="cpu", text_encoder=text_encoder, tokenizer=tokenizer
                 )
-                new_examples['prompt_embeds'] = prompt_embeds
+                new_examples["prompt_embeds"] = prompt_embeds
 
                 neg_prompt_embeds = encode_prompt(
-                    ["亮度过高，过曝，严重的色彩失真，低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲。"], device="cpu",
-                    text_encoder=text_encoder, 
+                    [
+                        "亮度过高，过曝，严重的色彩失真，低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲。"
+                    ],
+                    device="cpu",
+                    text_encoder=text_encoder,
                     tokenizer=tokenizer,
                 )
-                new_examples['neg_prompt_embeds'] = neg_prompt_embeds
+                new_examples["neg_prompt_embeds"] = neg_prompt_embeds
 
             return new_examples
 
@@ -1779,58 +1634,19 @@ def main():
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    global_step = 0
-    first_epoch = 0
     resume_batch = 0
-
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if re.fullmatch(r"checkpoint-\d+", d) and os.path.isdir(os.path.join(args.output_dir, d))]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-
-            pkl_path = os.path.join(os.path.join(args.output_dir, path), "sampler_pos_start.pkl")
-            sampler_progress = None
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-                    try:
-                        sampler_progress = pickle.load(file)
-                    except EOFError:
-                        # Older checkpoints stored the initial epoch instead of
-                        # the epoch at which they were saved.
-                        first_epoch = max(first_epoch, global_step // num_update_steps_per_epoch)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            print(f"Load pkl from {pkl_path}. Get first_epoch = {first_epoch}.")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(os.path.join(args.output_dir, path))
-            if rng_state.get("restored"):
-                args.seed = rng_state["seed"]
-            if sampler_progress is not None:
-                resume_batch = sampler_progress["consumed_batches"]
-                batch_sampler.sampler._pos_start = 0
-    else:
-        initial_global_step = 0
+    sampler_progress = {}
+    global_step, first_epoch = resume_from_checkpoint(
+        accelerator, args, num_update_steps_per_epoch, sampler_progress=sampler_progress,
+    )
+    initial_global_step = global_step
+    if not sampler_progress:
+        first_epoch = max(first_epoch, global_step // num_update_steps_per_epoch)
+    if rng_state.get("restored"):
+        args.seed = rng_state["seed"]
+    if sampler_progress:
+        resume_batch = sampler_progress["consumed_batches"]
+        batch_sampler.sampler._pos_start = 0
 
     epoch = resume_epoch = first_epoch
 
@@ -2294,35 +2110,15 @@ def main():
 
                         ratio = torch.exp(log_prob - sample["log_probs"][:, j])
 
-                        unclipped_loss = -adv * ratio
-                        clipped_loss = -adv * torch.clamp(
-                            ratio,
-                            1.0 - args.clip_range,
-                            1.0 + args.clip_range,
-                        )
-                        policy_loss = torch.maximum(unclipped_loss, clipped_loss).sum() / valid_counts[batch_idx, j]
-                        policy_loss = policy_loss / accumulation_size
-
+                        kl_per_sample = None
                         if args.grpo_beta > 0 and ref_prev_sample_mean is not None:
-                            # Per-step Gaussian KL between the policy and reference SDE transitions.
-                            # Policy and ref share the same timestep/scheduler, so the transition
-                            # std is identical and model-independent:
-                            #   sigma_step = std_dev_t * sqrt(-dt) = std_dev_t * sqrt_dt
-                            # (sd3_sde_with_logprob.py L71 adds std_dev_t*sqrt(-dt)*noise, and its
-                            #  L74 log_prob denominator is exactly 2*(std_dev_t*sqrt(-dt))**2).
-                            # Equal-variance Gaussians give KL = (mu - mu_ref)^2 / (2*sigma_step^2),
-                            # so the denominator MUST be 2*(std_dev_t*sqrt_dt)**2 to stay consistent
-                            # with the log_prob used in the ratio above. (flow_grpo's 2*std_dev_t**2
-                            # drops the (-dt) factor and contradicts its own log_prob -- do not copy.)
-                            # Latent is 5-D (B,C,1,H,W) -> average over dim=(1,2,3,4); std_dev_t and
-                            # sqrt_dt are (B,1,1,1,1) and squeeze to match the (B,) numerator.
-                            kl_per_sample = ((prev_sample_mean - ref_prev_sample_mean) ** 2).mean(dim=(1,2,3,4)) / (2 * (std_dev_t * sqrt_dt).reshape(-1) ** 2 + 1e-8)
-                            valid_mask = (adv.abs() > 0).to(kl_per_sample.dtype)
-                            kl_loss = (kl_per_sample * valid_mask).sum() / valid_counts[batch_idx, j] / accumulation_size
-                            loss = policy_loss + args.grpo_beta * kl_loss
-                        else:
-                            kl_loss = torch.tensor(0.0, device=accelerator.device)
-                            loss = policy_loss
+                            # Equal-variance Gaussian transitions use the same step variance as the SDE log probability.
+                            variance = (std_dev_t * sqrt_dt).reshape(-1).square()
+                            kl_per_sample = masked_mean((prev_sample_mean - ref_prev_sample_mean).square()) / (2 * variance + 1e-8)
+                        loss, policy_loss, kl_loss = compute_grpo_loss(
+                            ratio, adv, clip_range=args.clip_range, valid_count=valid_counts[batch_idx, j],
+                            accumulation_size=accumulation_size, kl_per_sample=kl_per_sample, beta=args.grpo_beta,
+                        )
 
                         approx_kl = 0.5 * torch.mean((log_prob - sample["log_probs"][:, j]) ** 2)
                         clipfrac = torch.mean((torch.abs(ratio - 1.0) > args.clip_range).float())
@@ -2392,18 +2188,7 @@ def main():
 
             if args.checkpointing_steps > 0 and global_step % args.checkpointing_steps == 0:
                 if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or (args.save_state and accelerator.num_processes > 1):
-                    if args.checkpoints_total_limit is not None:
-                        checkpoints = os.listdir(args.output_dir)
-                        checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                        checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-                        if len(checkpoints) >= args.checkpoints_total_limit:
-                            num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                            removing_checkpoints = checkpoints[0:num_to_remove]
-                            logger.info(f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save")
-                            logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-                            for removing_checkpoint in removing_checkpoints:
-                                removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                accelerator.defer_checkpoint_removal(removing_checkpoint)
+                    defer_checkpoint_cleanup(accelerator, args)
                     gc.collect()
                     torch.cuda.empty_cache()
                     torch.cuda.ipc_collect()
@@ -2428,7 +2213,7 @@ def main():
                                 logger.info(f"Saved safetensor to {safetensor_save_path}")
                         else:
                             accelerator_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-                            accelerator.save_state(accelerator_save_path)
+                            save_checkpoint(accelerator, args, global_step)
                             logger.info(f"Saved state to {accelerator_save_path}")
                         gc.collect()
                         torch.cuda.empty_cache()
@@ -2499,7 +2284,7 @@ def main():
                 logger.info(f"Saved safetensor to {safetensor_save_path}")
         else:
             accelerator_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-            accelerator.save_state(accelerator_save_path)
+            save_checkpoint(accelerator, args, global_step)
             logger.info(f"Saved state to {accelerator_save_path}")
 
     accelerator.end_training()

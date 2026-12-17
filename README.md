@@ -351,7 +351,7 @@ The table below summarizes currently supported model families and weights. Video
 
 > Notes:
 > - Audio-driven and reference models (FantasyTalking, InfiniteTalk, Phantom, TaoMate-H3) are incremental weights and must be used together with the corresponding base video weights and audio encoder.
-> - The TurboWan weights released by the TurboDiffusion scheme are listed above; other distillation schemes such as Flex-Forcing and PDD have no publicly released weights — train them following `scripts/{model_name}/README_TRAIN*.md` and then fill the resulting path into `transformer_path`.
+> - TurboWan weights are listed above. For Flex-Forcing, follow the training guide for the target model. For [MiniMax-H3 video PDD](scripts/minimax_h3/README_TRAIN_PDD_LORA.md), set `pdd_lora_path` to the trained checkpoint directory. Use `lora_path` for ordinary LoRA and `transformer_path` for full Transformer weights. [MiniMax-H3-Image](scripts/minimax_h3_image/README_TRAIN_LORA.md) includes six pre-fused PDD heads for inference. Select them with `output_head_type = "pdd"`.
 > - Weight names map one-to-one to folder names under `models/Diffusion_Transformer/`. Weights within the same family are not interchangeable; choose according to the inference task. If a weight is not listed here, it is either produced by this project or should be obtained from the upstream official repository.
 
 # IV. Video Works

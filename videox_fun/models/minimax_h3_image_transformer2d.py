@@ -44,7 +44,7 @@ from safetensors import safe_open
 
 from ..dist import (MiniMaxH3MultiGPUsAttnProcessor, get_sequence_parallel_rank,
                     get_sequence_parallel_world_size, get_sp_group)
-from ..utils.lora_utils_pdd import PDDPreFusedHeads
+from ..utils import PDDPreFusedHeads
 from .minimax_h3_conversion import (MiniMaxH3MixedPrecisionLoaderMixin,
                                     assign_original_tensors, get_transformer_key_plan,
                                     iter_original_transformer_tensors)

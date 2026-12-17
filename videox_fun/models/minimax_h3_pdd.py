@@ -1,38 +1,40 @@
-r"""Parallel Decoding Distillation (PDD) parts for MiniMax-H3.
+"""MiniMax-H3 parallel decoding for the video and audio streams."""
 
-The model-agnostic pieces — the plan math, [`PDDParallelHead`], [`PDDLoRALinear`], [`pdd_teacher_mode`], the checkpoint
-resolution — live in `videox_fun/utils/lora_utils_pdd.py` and are re-exported below, so every existing
-`from videox_fun.models.minimax_h3_pdd import ...` site keeps working. This file keeps only the MiniMax-H3 glue:
-which layers become parallel heads, how the packed-sequence teacher forward is called, and how the pipeline's step
-callback arms the plans.
-
-PDD (arXiv 2607.26004) turns a pre-trained flow model into a *parallel decoder*: the sampling interval is discretized
-into `N` intervals grouped into blocks of size `L`, and one network evaluation predicts the **mean velocity of every
-interval of the next block** instead of the single instantaneous velocity. Generation then advances `L` intervals per
-evaluation, i.e. `NFE = N / L`.
-
-MiniMax-H3 has two final heads — `proj_out` for the video rows and `audio_proj_out` for the audio rows — and both are
-repeated, as the paper does for the two towers of LTX-2.3. Video and audio ride the same block structure on two
-schedules (`shift=12.0` / `3.0`), so both modalities take the stage together and each advances by its own step size.
-
-The frozen teacher is the same module under [`pdd_teacher_mode`]: the low-rank updates of the backbone are switched off and
-both heads fall back to the pre-trained weights they were built from. There is no second copy of the 33 B backbone.
-"""
-
+import json
 import os
 
 import torch
+from safetensors.torch import load_file
 
-from videox_fun.utils.lora_utils_pdd import (
-    PDD_EMA_WEIGHTS_NAME, PDD_LEGACY_LIVE_WEIGHTS_NAME, PDD_WEIGHTS_NAME, PDDLoRALinear, PDDParallelHead, add_pdd_lora,
-    load_pdd_config, merge_pdd_lora, pdd_num_inference_steps, pdd_sampling_plan, pdd_state_dict, pdd_time_grid,
-    pdd_training_plan, pdd_teacher_mode, resolve_pdd_lora_path, shifted_sigma,
-)
+from ..utils import (PDDParallelHead, inject_lora, load_pdd_state_dict,
+                     merge_lora_layers, pdd_num_inference_steps,
+                     pdd_sampling_plan, pdd_time_grid, resolve_pdd_lora_path)
 
-# The generic class was `MiniMaxH3ParallelHead` before the model-agnostic parts moved to
-# `videox_fun/utils/lora_utils_pdd.py`; the alias is the same class object, so old imports and `isinstance` checks
-# keep working.
-MiniMaxH3ParallelHead = PDDParallelHead
+PDD_DEFAULT_CONFIG = {
+    "pdd_num_steps": 32,
+    "pdd_block_size": 4,
+    "lora_rank": 64,
+    "lora_alpha": 64.0,
+    "lora_targets": "to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear",
+}
+
+
+def load_pdd_config(weights_path, defaults=None):
+    r"""Rank / alpha / targets / grid next to the weights file (`pdd_config.json`), over `defaults`."""
+    config = dict(PDD_DEFAULT_CONFIG if defaults is None else defaults)
+    config_path = os.path.join(os.path.dirname(weights_path), "pdd_config.json")
+    if os.path.isfile(config_path):
+        with open(config_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        aliases = {"lora_rank": "rank", "lora_alpha": "network_alpha", "lora_targets": "target_name"}
+        for key in config:
+            if key in saved:
+                config[key] = saved[key]
+            elif aliases.get(key) in saved:
+                config[key] = saved[aliases[key]]
+    if not isinstance(config["lora_targets"], str):
+        config["lora_targets"] = ",".join(config["lora_targets"])
+    return config
 
 
 def attach_parallel_decoder(transformer, num_steps: int) -> None:
@@ -97,35 +99,54 @@ def pdd_teacher_mean_velocity(teacher, forward_kwargs, video, audio, index, grid
     return velocity[0][0].float(), velocity[1][0].float()
 
 
-def load_pdd_lora(transformer, pdd_lora_path):
-    r"""
-    Attach the parallel heads and LoRA, then load the resolved PDD weights into `transformer`.
+def prepare_pdd_model(transformer, target_names, rank, alpha, num_steps):
+    """Keep the output projections separate from the backbone's LoRA targets."""
+    if num_steps <= 0 or not all(isinstance(head, torch.nn.Linear) for head in (
+        transformer.proj_out, transformer.audio_proj_out
+    )):
+        raise ValueError("PDD needs a positive grid size and the two original H3 projections")
+    count = inject_lora(
+        transformer, target_names, rank, alpha, exclude=("proj_out", "audio_proj_out")
+    )
+    attach_parallel_decoder(transformer, num_steps)
+    return count
 
-    A checkpoint directory loads `pdd_ema.safetensors` when present (EMA inference export) and otherwise
-    `pdd.safetensors`. Returns the config the predict scripts need to arm the heads and pick NFE.
-    """
+
+def load_pdd_lora(transformer, pdd_lora_path, *, merge=False):
+    """Load a student. Only merge the backbone for inference, before quantization or sharding."""
     path = resolve_pdd_lora_path(pdd_lora_path)
     config = load_pdd_config(path)
-    add_pdd_lora(
-        transformer,
-        config["lora_targets"].split(","),
-        int(config["lora_rank"]),
-        float(config["lora_alpha"]),
-    )
-    attach_parallel_decoder(transformer, int(config["pdd_num_steps"]))
-    if path.endswith("safetensors"):
-        from safetensors.torch import load_file
-        state_dict = load_file(path)
+    if path.endswith(".safetensors"):
+        state = load_file(path)
     else:
-        state_dict = torch.load(path, map_location="cpu")
-    _, unexpected = transformer.load_state_dict(state_dict, strict=False)
-    print(f"From PDD checkpoint: {path} ({len(state_dict)} tensors, unexpected keys: {len(unexpected)})", flush=True)
-    assert not unexpected, f"{path} holds keys the parallel decoder does not have, e.g. {unexpected[:3]}."
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        state = state.get("state_dict", state)
+
+    prepare_pdd_model(
+        transformer, config["lora_targets"], int(config["lora_rank"]),
+        float(config["lora_alpha"]), int(config["pdd_num_steps"]),
+    )
+    load_pdd_state_dict(transformer, state)
+    if merge:
+        merge_lora_layers(transformer)
     return config
 
 
+def prepare_pdd_inference(transformer, pdd_lora_path, lora_path, num_inference_steps, *, teacher_default, merge=False):
+    """Resolve the requested inference grid before installing offload or quantization hooks."""
+    if pdd_lora_path is None:
+        return None, num_inference_steps
+    if lora_path is not None:
+        raise ValueError("lora_path and pdd_lora_path cannot be used together")
+    config = load_pdd_lora(transformer, pdd_lora_path, merge=merge)
+    return config, pdd_num_inference_steps(config, num_inference_steps, teacher_default)
+
+
 def pdd_step_callback(transformer, scheduler, audio_scheduler, config, num_inference_steps):
-    r"""Arm the fused block-mean plan before each pipeline step. Call this, then pass the return value as `callback_on_step_end`."""
+    """Reset both heads at the start of each request, then advance them after every step."""
+    if config is None:
+        return None
+    num_inference_steps = pdd_num_inference_steps(config, num_inference_steps)
     video_steps = pdd_time_grid(scheduler.shift, int(config["pdd_num_steps"])).diff()
     audio_steps = pdd_time_grid(audio_scheduler.shift, int(config["pdd_num_steps"])).diff()
     block_size = int(config["pdd_num_steps"]) // int(num_inference_steps)

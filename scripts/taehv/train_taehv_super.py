@@ -50,10 +50,15 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
-                             AspectRatioBatchImageVideoSampler,
-                             ImageVideoSampler, RandomSampler, VideoDataset,
-                             get_closest_ratio)
+from videox_fun.data import (
+    ASPECT_RATIO_512,
+    AspectRatioBatchImageVideoSampler,
+    ImageVideoSampler,
+    RandomSampler,
+    VideoDataset,
+    get_video_sample_length,
+    get_closest_ratio,
+)
 from videox_fun.models import AutoencoderKLWan3_8, AutoencoderTinyWan
 from videox_fun.utils import (add_training_precision_args,
                               FSDPEMA, PauseAwareTqdm,
@@ -62,7 +67,9 @@ from videox_fun.utils import (add_training_precision_args,
                               configure_training_precision, create_optimizer,
                               initialize_training_seed,
                               parse_trainable_module_learning_rates,
-                              save_videos_grid)
+                              save_videos_grid,
+                              register_checkpoint_hooks, register_ema_hooks,
+                              save_checkpoint)
 
 check_min_version("0.18.0.dev0")
 logger = get_logger(__name__, log_level="INFO")
@@ -958,8 +965,11 @@ def main():
             model.load_state_dict(load_model.state_dict(), strict=True)
             del load_model
 
-    accelerator.register_save_state_pre_hook(save_model_hook)
-    accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, save_model_fn=save_model_hook, load_model_fn=load_model_hook,
+    )
+    if sharded and args.use_ema:
+        register_ema_hooks(accelerator, ema_tae, subfolder="taehv_ema")
 
     # ==================== Optimizer ====================
     if args.scale_lr:
@@ -989,17 +999,21 @@ def main():
 
     def collate_fn(examples, target_size=None):
         """Resize/crop to a fixed or bucket canvas and align clips to 4k+1 frames."""
-        frames = (min(len(e["pixel_values"]) for e in examples) - 1) // 4 * 4 + 1
-        height, width = target_size or (args.video_sample_height, args.video_sample_width)
+        frames = get_video_sample_length(examples, len(examples[0]["pixel_values"]), 4)
+        (height, width) = target_size or (args.video_sample_height, args.video_sample_width)
+
         videos = []
+
         for example in examples:
             x = torch.from_numpy(example["pixel_values"][:frames]).permute(0, 3, 1, 2).float()
-            h, w = x.shape[-2:]
+            (h, w) = x.shape[-2:]
             scale = max(height / h, width / w)
             resize_size = (math.ceil(h * scale), math.ceil(w * scale))
+
             x = transforms.functional.resize(x, resize_size, antialias=True)
             x = transforms.functional.center_crop(x, (height, width))
             videos.append(x.div_(127.5).sub_(1))
+
         return {"pixel_values": torch.stack(videos).permute(0, 2, 1, 3, 4).contiguous()}
 
     if args.enable_bucket:
@@ -1285,7 +1299,7 @@ def main():
                         torch.cuda.empty_cache()
                         save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         with progress_bar.paused():
-                            accelerator.save_state(save_path)
+                            save_checkpoint(accelerator, args, global_step)
                             gc.collect()
                             torch.cuda.empty_cache()
                         logger.info(f"Saved state to {save_path}")
@@ -1306,7 +1320,7 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
         save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        accelerator.save_state(save_path)
+        save_checkpoint(accelerator, args, global_step)
         logger.info(f"Saved state to {save_path}")
     accelerator.end_training()
 

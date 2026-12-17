@@ -31,9 +31,7 @@ import inspect
 import logging
 import math
 import os
-import pickle
 import random
-import shutil
 import sys
 import warnings
 
@@ -54,10 +52,7 @@ from diffusers.training_utils import (EMAModel,
 from diffusers.utils.torch_utils import is_compiled_module
 from einops import rearrange
 from omegaconf import OmegaConf
-from packaging import version
-from PIL import Image
 from torch.utils.tensorboard import SummaryWriter
-from torchvision import transforms
 from transformers.utils import ContextManagers
 
 import datasets
@@ -67,12 +62,12 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
-                             ASPECT_RATIO_RANDOM_CROP_PROB,
+from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
-                             ImageVideoDataset, ImageVideoSampler,
-                             RandomSampler, VideoSpeechControlDataset,
-                             get_closest_ratio, get_random_mask)
+                             ImageVideoSampler, RandomSampler,
+                             VideoSpeechControlDataset, get_sample_transform,
+                             get_video_sample_length, get_random_mask,
+                             get_video_sample_size, to_pixel_values)
 from videox_fun.models import (AutoencoderKLMiniMaxH3,
                                AutoencoderKLMiniMaxH3Audio,
                                MiniMaxH3ControlTransformer3DModel,
@@ -87,14 +82,19 @@ from videox_fun.pipeline.pipeline_minimax_h3 import (
     build_row_timesteps, patchify_video_latents, unpatchify_video_tokens,
     video_latent_num_frames)
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup, resume_from_checkpoint, save_checkpoint,
+                              compute_flow_matching_loss,
                               FSDPEMA, MiniMaxH3Scheduler, PauseAwareTqdm,
                               build_trainable_optimizer_groups,
+                              clip_gradients,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_optimizer,
                               get_video_to_video_latent,
                               initialize_training_seed,
                               parse_trainable_module_learning_rates,
-                              save_videos_grid, save_videos_with_audio_grid)
+                              save_videos_grid, save_videos_with_audio_grid,
+                              register_checkpoint_hooks,
+                              save_sanity_check)
 
 # Silences diffusers' `randn_tensor` notice about CPU generators producing CUDA tensors (the tensor is created
 # on CPU and moved to GPU; harmless, only a marginal speed note).
@@ -172,14 +172,6 @@ def shifted_sigma(shift: float, sigma: torch.Tensor) -> torch.Tensor:
     r"""The exponential sigma shift of `MiniMaxH3Scheduler`, `sigma' = s*sigma / (1 + (s-1)*sigma)`."""
     return shift * sigma / (1 + (shift - 1) * sigma)
 
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
 
 
 def snap_num_frames(actual_num_frames, max_num_frames):
@@ -953,110 +945,13 @@ def main():
     # ------------------------------------------------------------------ save / load hooks
     # `accelerate` 0.16.0+ supports custom saving hooks; the full transformer is serialized in the diffusers
     # layout (`transformer/`) so the predict scripts and the pipeline load it with zero changes.
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                if getattr(accelerator, "is_fsdp2", False):
-                    # `accelerator.get_state_dict` gathers the FSDP2 full state dict on the GPU, which OOMs on a
-                    # model this large at steady-state occupancy; offload the gather straight to CPU instead.
-                    from torch.distributed.checkpoint.state_dict import (
-                        StateDictOptions, get_model_state_dict)
-                    accelerate_state_dict = get_model_state_dict(
-                        models[-1], options=StateDictOptions(full_state_dict=True, cpu_offload=True)
-                    )
-                else:
-                    accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-
-                    # Serialized in the diffusers layout (`transformer/` plus its `config.json`) so the predict
-                    # scripts load the checkpoint with `from_pretrained(..., subfolder="transformer")` instead of a
-                    # hand-rolled `load_state_dict(..., strict=False)`, which silently accepts a mismatched file.
-                    save_directory = os.path.join(output_dir, "transformer")
-                    os.makedirs(save_directory, exist_ok=True)
-                    safetensor_save_path = os.path.join(save_directory, f"diffusion_pytorch_model.safetensors")
-                    # MiniMax-H3 ships a mixed-precision checkpoint, and the modules the model pins in float32
-                    # (`_keep_in_fp32_modules`: the patch projections — `control_proj_in` included, it matches the
-                    # `proj_in` substring — the timestep MLP and the two output heads) have to stay float32 here;
-                    # casting them to `weight_dtype` would quantize exactly the weights whose precision the
-                    # released model depends on.
-                    fp32_patterns = MiniMaxH3ControlTransformer3DModel._keep_in_fp32_modules
-                    accelerate_state_dict = {
-                        k: v.to(dtype=torch.float32 if any(p in k for p in fp32_patterns) else weight_dtype)
-                        for k, v in accelerate_state_dict.items()
-                    }
-                    save_file(accelerate_state_dict, safetensor_save_path, metadata={"format": "pt"})
-                    accelerator.unwrap_model(models[-1]).save_config(save_directory)
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-                if args.use_ema:
-                    # Every rank joins the FULL_STATE_DICT all-gather inside.
-                    ema_transformer.save_pretrained(os.path.join(output_dir, "transformer_ema"))
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_transformer.load_pretrained(os.path.join(input_dir, "transformer_ema"))
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                if accelerator.is_main_process:
-                    if args.use_ema:
-                        ema_transformer.save_pretrained(os.path.join(output_dir, "transformer_ema"))
-
-                    models[0].save_pretrained(os.path.join(output_dir, "transformer"))
-                    if not args.use_deepspeed:
-                        weights.pop()
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_path = os.path.join(input_dir, "transformer_ema")
-                    _, ema_kwargs = MiniMaxH3ControlTransformer3DModel.load_config(ema_path, return_unused_kwargs=True)
-                    load_model = MiniMaxH3ControlTransformer3DModel.from_pretrained(
-                        input_dir, subfolder="transformer_ema",
-                        low_cpu_mem_usage=True,
-                    )
-                    load_model = EMAModel(load_model.parameters(), model_cls=MiniMaxH3ControlTransformer3DModel, model_config=load_model.config)
-                    load_model.load_state_dict(ema_kwargs)
-
-                    ema_transformer.load_state_dict(load_model.state_dict())
-                    ema_transformer.to(accelerator.device)
-                    del load_model
-
-                for i in range(len(models)):
-                    # pop models so that they are not loaded again
-                    model = models.pop()
-
-                    # load diffusers style into model
-                    load_model = MiniMaxH3ControlTransformer3DModel.from_pretrained(
-                        input_dir, subfolder="transformer",
-                        low_cpu_mem_usage=True,
-                    )
-                    model.register_to_config(**load_model.config)
-
-                    model.load_state_dict(load_model.state_dict())
-                    del load_model
-
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, sampler=lambda: batch_sampler.sampler, get_epoch=lambda: epoch,
+        sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
+        model_cls=MiniMaxH3ControlTransformer3DModel,
+        ema_model=ema_transformer if args.use_ema else None,
+        save_config=True,
+    )
 
     if args.gradient_checkpointing:
         transformer.enable_gradient_checkpointing()
@@ -1135,183 +1030,72 @@ def main():
         )
 
         def collate_fn(examples):
-            def get_length_to_frame_num(token_length):
-                if args.video_sample_size > 256:
-                    sample_sizes = list(range(256, args.video_sample_size + 1, 128))
-
-                    if sample_sizes[-1] != args.video_sample_size:
-                        sample_sizes.append(args.video_sample_size)
-                else:
-                    sample_sizes = [args.video_sample_size]
-
-                length_to_frame_num = {
-                    sample_size: (min(token_length / sample_size / sample_size, args.video_sample_n_frames) - 5) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 5 for sample_size in sample_sizes
-                }
-
-                return length_to_frame_num
-
-            def get_random_downsample_ratio(sample_size, image_ratio=[],
-                                            all_choices=False, rng=None):
-                def _create_special_list(length):
-                    if length == 1:
-                        return [1.0]
-                    if length >= 2:
-                        first_element = 0.90
-                        remaining_sum = 1.0 - first_element
-                        other_elements_value = remaining_sum / (length - 1)
-                        special_list = [first_element] + [other_elements_value] * (length - 1)
-                        return special_list
-
-                if sample_size >= 1536:
-                    number_list = [1, 1.25, 1.5, 2, 2.5, 3] + image_ratio 
-                elif sample_size >= 1024:
-                    number_list = [1, 1.25, 1.5, 2] + image_ratio
-                elif sample_size >= 768:
-                    number_list = [1, 1.25, 1.5] + image_ratio
-                elif sample_size >= 512:
-                    number_list = [1] + image_ratio
-                else:
-                    number_list = [1]
-
-                if all_choices:
-                    return number_list
-
-                number_list_prob = np.array(_create_special_list(len(number_list)))
-                if rng is None:
-                    return np.random.choice(number_list, p=number_list_prob)
-                else:
-                    return rng.choice(number_list, p=number_list_prob)
-
-            # Get token length
-            target_token_length = args.video_sample_n_frames * args.token_sample_size * args.token_sample_size
-            length_to_frame_num = get_length_to_frame_num(target_token_length)
-
-            # Create new output
-            new_examples                          = {}
-            new_examples["pixel_values"]          = []
-            new_examples["control_pixel_values"]  = []
-            new_examples["text"]                  = []
-            new_examples["audio"]                 = []
-            new_examples["fps"]                   = []
-
-            # Used in Inpaint mode (`--enable_inpaint`)
-            if args.enable_inpaint:
-                new_examples["mask_pixel_values"] = []
-                new_examples["mask"]              = []
-
-            # Get downsample ratio in image and videos
-            pixel_value     = examples[0]["pixel_values"]
-            f, h, w, c      = np.shape(pixel_value)
-
-            if args.random_hw_adapt:
-                if args.training_with_video_token_length:
-                    local_min_size = np.min(np.array([np.mean(np.array([np.shape(example["pixel_values"])[1], np.shape(example["pixel_values"])[2]])) for example in examples]))
-                    # The video will be resized to a lower resolution than its own.
-                    choice_list = [length for length in list(length_to_frame_num.keys()) if length < local_min_size * 1.25]
-                    if len(choice_list) == 0:
-                        choice_list = list(length_to_frame_num.keys())
-                    local_video_sample_size = np.random.choice(choice_list)
-                    batch_video_length = length_to_frame_num[local_video_sample_size]
-                    random_downsample_ratio = args.video_sample_size / local_video_sample_size
-                else:
-                    random_downsample_ratio = get_random_downsample_ratio(args.video_sample_size)
-                    batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-            else:
-                random_downsample_ratio = 1
-                batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-
-            aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-
-            closest_size, closest_ratio = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
-            closest_size = [int(x / 32) * 32 for x in closest_size]
-
-            min_example_length = min(
-                [example["pixel_values"].shape[0] for example in examples]
+            closest_size, batch_video_length = get_video_sample_size(
+                examples,
+                args.video_sample_size,
+                args.video_sample_n_frames,
+                sample_n_frames_bucket_interval,
+                token_size=args.token_sample_size if args.training_with_video_token_length else None,
+                random_hw_adapt=args.random_hw_adapt,
+                multiple=32,
+                frame_start=5,
+                frame_offset=5,
             )
-            # The 17n + 5 rounding below cannot invent frames: a sample shorter than the 5 the video VAE needs makes
-            # it land on a negative count, the floor to 5 further down then hides that, and the slice still yields
-            # only the few frames the sample holds — which surfaces much later as `video_latent_num_frames` rejecting
-            # a frame count that is not 17n + 5. Fail here, where the cause is still legible.
-            if min_example_length < 5:
-                raise ValueError(
-                    f"The shortest sample in this batch holds {min_example_length} frames; MiniMax-H3's video VAE "
-                    "encodes 17 * n + 5 frames and so needs at least 5. Drop the clips that yield fewer than 5 "
-                    "sampled frames from the training meta, or lower `--video_sample_stride`."
+
+            new_examples         = {"pixel_values": [], "control_pixel_values": []}
+            new_examples["text"] = [example["text"] for example in examples]
+
+            if args.enable_inpaint:
+                new_examples["mask"] = []
+
+            transform = get_sample_transform(closest_size, examples[0]["pixel_values"].shape[1:3], normalize=False)
+
+            if min(len(example["pixel_values"]) for example in examples) < 5:
+                raise ValueError("MiniMax-H3 needs at least 5 frames per sample.")
+
+            batch_video_length = max(
+                5,
+                get_video_sample_length(
+                    examples, batch_video_length, sample_n_frames_bucket_interval, frame_offset=5
                 )
-            batch_video_length = int(min(batch_video_length, min_example_length))
-
-            # The MiniMax-H3 video VAE encodes 17n + 5 frames.
-            batch_video_length = (batch_video_length - 5) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 5
-
-            if batch_video_length < 5:
-                batch_video_length = 5
+            )
+            target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
+            new_examples["audio"] = []
 
             for example in examples:
-                # To 0~1
-                pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                pixel_values = pixel_values / 255.
-
-                # The control video goes through the exact same geometry as the target video, so the patchified
-                # control rows align one-to-one with the video rows of the packed sequence.
-                control_pixel_values = torch.from_numpy(example["control_pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                control_pixel_values = control_pixel_values / 255.
-
-                # Get adapt hw for resize
-                if closest_size[0] / h > closest_size[1] / w:
-                    resize_size = closest_size[0], int(w * closest_size[0] / h)
-                else:
-                    resize_size = int(h * closest_size[1] / w), closest_size[1]
-
-                transform = transforms.Compose([
-                    transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                    transforms.CenterCrop(closest_size),
-                ])
-
-                pixel_values = transform(pixel_values)[:batch_video_length]
-                new_examples["pixel_values"].append(pixel_values)
-                new_examples["control_pixel_values"].append(transform(control_pixel_values)[:batch_video_length])
-                new_examples["text"].append(example["text"])
-
-                # The mask follows WanFun's recipe (scripts/wan2.1_fun/train_lora.py): a random inpaint mask
-                # over the sampled clip, and the masked video (masked pixels zeroed) that the VAE encodes as the
-                # inpaint latents. Where the zeroing happens — before or after the normalization — follows the
-                # checkpoint's `inpaint_masked_pixel_mode` at encode time below; this collated copy keeps the
-                # legacy layout so the sanity-check dump stays available either way.
-                if args.enable_inpaint:
-                    mask = get_random_mask(pixel_values.size()).float()
-                    new_examples["mask_pixel_values"].append(pixel_values * (1 - mask))
-                    new_examples["mask"].append(mask)
-
-                # Slice the waveform like the frames: the dataset sliced it across the sample's full span, but the
-                # batch may keep fewer frames (the bucket minimum), so cut the audio to the kept span first and
-                # then rescale it onto the 24 fps timeline of `batch_video_length` (a no-op when the lengths
-                # already match within rounding; it also absorbs clips whose metadata fps disagrees with the real
-                # frame rate, which the dataset's span check missed).
-                # The waveform is `(channels, num_samples)` on the stereo route, so the length is the last axis.
-                audio_length = example["audio"].shape[-1]
-                example_frames = example["pixel_values"].shape[0]
-                batch_audio_length = int(audio_length / example_frames * batch_video_length)
-                # The `num_frames / fps` span the audio latent grid keys off, as in the inference pipeline.
-                target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
-                new_examples["audio"].append(
-                    resample_waveform_to_span(example["audio"][..., :batch_audio_length], target_audio_length)
+                new_examples["pixel_values"].append(
+                    transform(to_pixel_values(example["pixel_values"]))[:batch_video_length]
                 )
-                new_examples["fps"].append(example.get("fps", 24))
+                new_examples["control_pixel_values"].append(
+                    transform(to_pixel_values(example["control_pixel_values"]))[:batch_video_length]
+                )
 
-            # Limit the number of frames to the same
-            new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
-            new_examples["control_pixel_values"] = torch.stack([example for example in new_examples["control_pixel_values"]])
+                if args.enable_inpaint:
+                    new_examples["mask"].append(get_random_mask(new_examples["pixel_values"][-1].size()).float())
+
+                audio = example["audio"]
+                batch_audio_length = int(audio.shape[-1] / len(example["pixel_values"]) * batch_video_length)
+                new_examples["audio"].append(
+                    resample_waveform_to_span(audio[..., :batch_audio_length], target_audio_length)
+                )
+
+            new_examples["pixel_values"]         = torch.stack(new_examples["pixel_values"])
+            new_examples["control_pixel_values"] = torch.stack(new_examples["control_pixel_values"])
+
             if args.enable_inpaint:
-                new_examples["mask_pixel_values"] = torch.stack([example for example in new_examples["mask_pixel_values"]])
-                new_examples["mask"] = torch.stack([example for example in new_examples["mask"]])
+                new_examples["mask"]              = torch.stack(new_examples["mask"])
+                new_examples["mask_pixel_values"] = new_examples["pixel_values"] * (1 - new_examples["mask"])
 
-            # Pad audio to same length and stack
             max_audio_length = max(audio.shape[-1] for audio in new_examples["audio"])
-            new_examples["audio"] = torch.stack([
-                F.pad(audio, (0, max_audio_length - audio.shape[-1]))
-                for audio in new_examples["audio"]
-            ])
-            new_examples["fps"] = new_examples["fps"]
+            new_examples["audio"] = torch.stack(
+                [
+                    torch.nn.functional.pad(audio, (0, max_audio_length - audio.shape[-1]))
+                    for audio in new_examples["audio"]
+                ]
+            )
+
+            new_examples["fps"] = [example.get("fps", 24) for example in examples]
+
             return new_examples
 
         # DataLoaders creation:
@@ -1333,83 +1117,56 @@ def main():
         )
 
         def collate_fn(examples):
-            # `VideoSpeechControlDataset` returns `[-1, 1]` pixels; MiniMax-H3 wants `[0, 1]` and ImageNet-normalizes
-            # the encoder input itself, so hand the loop `[0, 1]` and drop the rest. The control video gets the same
-            # treatment. The audio waveform is sliced to the video span and right-padded to a common length so the
-            # batch stacks.
-            min_example_length = min(
-                [example["pixel_values"].shape[0] for example in examples]
-            )
-            if min_example_length < 5:
-                raise ValueError(f"The shortest sample holds {min_example_length} frames; MiniMax-H3 needs at least 5.")
-            batch_video_length = int(min(args.video_sample_n_frames, min_example_length))
+            new_examples         = {"pixel_values": [], "control_pixel_values": []}
+            new_examples["text"] = [example["text"] for example in examples]
 
-            # The MiniMax-H3 video VAE encodes 17n + 5 frames.
-            batch_video_length = (batch_video_length - 5) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 5
-
-            if batch_video_length < 5:
-                batch_video_length = 5
-
-            # Create new output
-            new_examples                          = {}
-            new_examples["pixel_values"]          = []
-            new_examples["control_pixel_values"]  = []
-            new_examples["text"]                  = []
-            new_examples["audio"]                 = []
-            new_examples["fps"]                   = []
-
-            # Used in Inpaint mode (`--enable_inpaint`)
             if args.enable_inpaint:
-                new_examples["mask_pixel_values"] = []
-                new_examples["mask"]              = []
+                new_examples["mask"] = []
+
+            if min(len(example["pixel_values"]) for example in examples) < 5:
+                raise ValueError("MiniMax-H3 needs at least 5 frames per sample.")
+
+            batch_video_length = max(
+                5,
+                get_video_sample_length(
+                    examples, args.video_sample_n_frames, sample_n_frames_bucket_interval, frame_offset=5
+                ),
+            )
+            target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
+            new_examples["audio"] = []
 
             for example in examples:
-                # To 0~1
-                pixel_values = example["pixel_values"][:batch_video_length] * 0.5 + 0.5
-                new_examples["pixel_values"].append(pixel_values)
-                control_pixel_values = example["control_pixel_values"][:batch_video_length]
-                new_examples["control_pixel_values"].append(control_pixel_values * 0.5 + 0.5)
-                new_examples["text"].append(example["text"])
-
-                # The mask mirrors scripts/flux2_fun/train_control.py: a random inpaint mask over the sliced
-                # clip, and the masked video (masked pixels zeroed) that the VAE encodes as the inpaint latents.
-                # The zeroing point follows `inpaint_masked_pixel_mode` at encode time below, same as the video
-                # collate above.
-                if args.enable_inpaint:
-                    mask = get_random_mask(pixel_values.size()).float()
-                    new_examples["mask_pixel_values"].append(pixel_values * (1 - mask))
-                    new_examples["mask"].append(mask)
-
-                # Slice the waveform like the frames: the dataset sliced it across the sample's full span, but the
-                # batch may keep fewer frames (the bucket minimum), so cut the audio to the kept span first and
-                # then rescale it onto the 24 fps timeline of `batch_video_length` (a no-op when the lengths
-                # already match within rounding; it also absorbs clips whose metadata fps disagrees with the real
-                # frame rate, which the dataset's span check missed).
-                # The waveform is `(channels, num_samples)` on the stereo route, so the length is the last axis.
-                audio_length = example["audio"].shape[-1]
-                example_frames = example["pixel_values"].shape[0]
-                batch_audio_length = int(audio_length / example_frames * batch_video_length)
-                # The `num_frames / fps` span the audio latent grid keys off, as in the inference pipeline.
-                target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
-                new_examples["audio"].append(
-                    resample_waveform_to_span(example["audio"][..., :batch_audio_length], target_audio_length)
+                new_examples["pixel_values"].append(example["pixel_values"][:batch_video_length] * 0.5 + 0.5)
+                new_examples["control_pixel_values"].append(
+                    example["control_pixel_values"][:batch_video_length] * 0.5 + 0.5
                 )
-                new_examples["fps"].append(example.get("fps", 24))
 
-            # Limit the number of frames to the same
-            new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
-            new_examples["control_pixel_values"] = torch.stack([example for example in new_examples["control_pixel_values"]])
+                if args.enable_inpaint:
+                    new_examples["mask"].append(get_random_mask(new_examples["pixel_values"][-1].size()).float())
+
+                audio = example["audio"]
+                batch_audio_length = int(audio.shape[-1] / len(example["pixel_values"]) * batch_video_length)
+                new_examples["audio"].append(
+                    resample_waveform_to_span(audio[..., :batch_audio_length], target_audio_length)
+                )
+
+            new_examples["pixel_values"]         = torch.stack(new_examples["pixel_values"])
+            new_examples["control_pixel_values"] = torch.stack(new_examples["control_pixel_values"])
+
             if args.enable_inpaint:
-                new_examples["mask_pixel_values"] = torch.stack([example for example in new_examples["mask_pixel_values"]])
-                new_examples["mask"] = torch.stack([example for example in new_examples["mask"]])
+                new_examples["mask"]              = torch.stack(new_examples["mask"])
+                new_examples["mask_pixel_values"] = new_examples["pixel_values"] * (1 - new_examples["mask"])
 
-            # Pad audio to same length and stack
             max_audio_length = max(audio.shape[-1] for audio in new_examples["audio"])
-            new_examples["audio"] = torch.stack([
-                F.pad(audio, (0, max_audio_length - audio.shape[-1]))
-                for audio in new_examples["audio"]
-            ])
-            new_examples["fps"] = new_examples["fps"]
+            new_examples["audio"] = torch.stack(
+                [
+                    torch.nn.functional.pad(audio, (0, max_audio_length - audio.shape[-1]))
+                    for audio in new_examples["audio"]
+                ]
+            )
+
+            new_examples["fps"] = [example.get("fps", 24) for example in examples]
+
             return new_examples
 
         train_dataloader = torch.utils.data.DataLoader(
@@ -1511,47 +1268,9 @@ def main():
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
 
-    global_step = 0
-    first_epoch = 0
-
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-
-            checkpoint_folder_path = os.path.join(args.output_dir, path)
-            pkl_path = os.path.join(checkpoint_folder_path, "sampler_pos_start.pkl")
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            print(f"Load pkl from {pkl_path}. Get first_epoch = {first_epoch}.")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            with restore_frozen_requires_grad(transformer, trainable_module_names, args.use_fsdp):
-                accelerator.load_state(checkpoint_folder_path)
-    else:
-        initial_global_step = 0
+    with restore_frozen_requires_grad(transformer, trainable_module_names, args.use_fsdp):
+        global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
+    initial_global_step = global_step
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
@@ -1560,6 +1279,7 @@ def main():
         disable=not accelerator.is_local_main_process,
     )
 
+    epoch = first_epoch
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         train_video_loss = 0.0
@@ -1568,40 +1288,25 @@ def main():
         for step, batch in enumerate(train_dataloader):
             # Sanity check: save the first batch so a glance at output_dir/sanity_check confirms the data pipe
             # (target video *and* its paired control video, plus the paired waveform muxed into the target video).
-            if epoch == first_epoch and step == 0:
-                pixel_values, control_pixel_values, texts = batch["pixel_values"].cpu(), batch["control_pixel_values"].cpu(), batch["text"]
+            if accelerator.is_main_process and epoch == first_epoch and step == 0:
+                preview_names = save_sanity_check(batch, args.output_dir, global_step, rescale=False)
                 audios = batch["audio"].cpu()
-                os.makedirs(os.path.join(args.output_dir, "sanity_check"), exist_ok=True)
-                for idx, (pixel_value, control_pixel_value, text) in enumerate(zip(pixel_values, control_pixel_values, texts)):
-                    pixel_value = pixel_value[None].permute(0, 2, 1, 3, 4)
-                    control_pixel_value = control_pixel_value[None].permute(0, 2, 1, 3, 4)
-                    gif_name = "-".join(text.replace("/", "").split()[:10]) if not text == "" else f"{global_step}-{idx}"
-                    save_videos_grid(pixel_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}.mp4", rescale=False)
-                    save_videos_grid(control_pixel_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}-control.mp4", rescale=False)
-                    # Audio check: the collate slices the waveform onto the `num_frames / 24` span and rescales it
-                    # onto the batch timeline, so muxing it back into the target video exposes any span / alignment
-                    # breakage (drift, silent audio, wrong sample rate) before it surfaces as a latent mismatch.
-                    # The keep-dim wrap makes `audio[0]` inside the saver see the per-sample `(C, T)` waveform.
+                for idx, name in enumerate(preview_names):
+                    pixel_value = batch["pixel_values"][idx].cpu()[None].permute(0, 2, 1, 3, 4)
+                    control_pixel_value = batch["control_pixel_values"][idx].cpu()[None].permute(0, 2, 1, 3, 4)
+                    save_videos_grid(control_pixel_value, f"{args.output_dir}/sanity_check/{name}-control.mp4", rescale=False)
                     save_videos_with_audio_grid(
-                        pixel_value, audios[idx : idx + 1],
-                        f"{args.output_dir}/sanity_check/{gif_name[:10]}-audio.mp4",
-                        fps=MINIMAX_H3_FPS,
-                        audio_sample_rate=audio_sr,
-                        rescale=False,
+                        pixel_value, audios[idx:idx + 1], f"{args.output_dir}/sanity_check/{name}-audio.mp4",
+                        fps=MINIMAX_H3_FPS, audio_sample_rate=audio_sr, rescale=False,
                     )
                     if args.enable_inpaint:
+                        mask_value = batch["mask"][idx].cpu()[None].permute(0, 2, 1, 3, 4)
                         if inpaint_masked_pixel_mode == "post_norm":
-                            # The model sees mid-gray holes (zero in normalized space), not black ones; mirror
-                            # that in the dump instead of the collated pre-normalization zeroing.
-                            mask_pixel_value = (
-                                batch["pixel_values"][idx] * (1 - batch["mask"][idx])
-                                + 0.5 * batch["mask"][idx]
-                            ).cpu()[None].permute(0, 2, 1, 3, 4)
+                            mask_pixel_value = pixel_value * (1 - mask_value) + 0.5 * mask_value
                         else:
                             mask_pixel_value = batch["mask_pixel_values"][idx].cpu()[None].permute(0, 2, 1, 3, 4)
-                        mask_value = batch["mask"][idx].cpu()[None].permute(0, 2, 1, 3, 4).repeat(1, 3, 1, 1, 1)
-                        save_videos_grid(mask_pixel_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}-mask_pixel.mp4", rescale=False)
-                        save_videos_grid(mask_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}-mask.mp4", rescale=False)
+                        save_videos_grid(mask_pixel_value, f"{args.output_dir}/sanity_check/{name}-mask_pixel.mp4", rescale=False)
+                        save_videos_grid(mask_value.repeat(1, 3, 1, 1, 1), f"{args.output_dir}/sanity_check/{name}-mask.mp4", rescale=False)
 
             with accelerator.accumulate(transformer):
                 # Batch-level training (bs=1): the packed-sequence layout (text tokens + condition + audio +
@@ -1878,12 +1583,8 @@ def main():
                 # different row counts (~5e5 video rows against ~5e3 audio rows), so an equal weight gives every
                 # audio element roughly a hundred times the gradient of a video element; the two terms are logged
                 # separately below so a run dragged by one modality is visible instead of hidden in `train_loss`.
-                video_loss = F.mse_loss(
-                    video_output[0].float(), target_rows.float(), reduction="mean"
-                )
-                audio_loss = F.mse_loss(
-                    audio_output[0].float(), audio_target_rows.float(), reduction="mean"
-                )
+                video_loss = compute_flow_matching_loss(video_output[0], target_rows)
+                audio_loss = compute_flow_matching_loss(audio_output[0], audio_target_rows)
                 loss = 0.5 * video_loss + 0.5 * audio_loss
 
                 # Gather the losses across all processes for logging (if we use distributed training).
@@ -1907,33 +1608,20 @@ def main():
                     )
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    if not args.use_deepspeed and not args.use_fsdp:
-                        trainable_params_grads = [p.grad for p in trainable_params if p.grad is not None]
-                        trainable_params_total_norm = torch.norm(torch.stack([torch.norm(g.detach(), 2) for g in trainable_params_grads]), 2)
-                        max_grad_norm = linear_decay(args.max_grad_norm * args.initial_grad_norm_ratio, args.max_grad_norm, args.abnormal_norm_clip_start, global_step)
-                        if trainable_params_total_norm / max_grad_norm > 5 and global_step > args.abnormal_norm_clip_start:
-                            actual_max_grad_norm = max_grad_norm / min((trainable_params_total_norm / max_grad_norm), 10)
-                        else:
-                            actual_max_grad_norm = max_grad_norm
-                    else:
-                        actual_max_grad_norm = args.max_grad_norm
-
-                    if not args.use_deepspeed and not args.use_fsdp and args.report_model_info and accelerator.is_main_process:
-                        if trainable_params_total_norm > 1 and global_step > args.abnormal_norm_clip_start:
-                            for name, param in transformer.named_parameters():
-                                if param.requires_grad:
-                                    writer.add_scalar(f'gradients/before_clip_norm/{name}', param.grad.norm(), global_step=global_step)
-
                     if getattr(accelerator, "is_fsdp2", False):
                         # `accelerator.clip_grad_norm_` compares the passed parameters against `model.parameters()`
                         # with `==`, which dispatches `aten.eq` on the FSDP2 DTensor parameters and crashes; the
                         # FSDP2 branch of that check would call the same vanilla clip anyway.
-                        norm_sum = torch.nn.utils.clip_grad_norm_(trainable_params, actual_max_grad_norm)
+                        torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
+                    elif args.use_deepspeed or args.use_fsdp:
+                        accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
                     else:
-                        norm_sum = accelerator.clip_grad_norm_(trainable_params, actual_max_grad_norm)
-                    if not args.use_deepspeed and not args.use_fsdp and args.report_model_info and accelerator.is_main_process:
-                        writer.add_scalar(f'gradients/norm_sum', norm_sum, global_step=global_step)
-                        writer.add_scalar(f'gradients/actual_max_grad_norm', actual_max_grad_norm, global_step=global_step)
+                        clip_gradients(
+                            accelerator, trainable_params, args.max_grad_norm, global_step,
+                            initial_grad_norm_ratio=args.initial_grad_norm_ratio,
+                            abnormal_norm_clip_start=args.abnormal_norm_clip_start,
+                            model=transformer, writer=writer if accelerator.is_main_process and args.report_model_info else None,
+                        )
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
@@ -1968,30 +1656,11 @@ def main():
 
                 if global_step % args.checkpointing_steps == 0:
                     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                )
-                                logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                for removing_checkpoint in removing_checkpoints:
-                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                    accelerator.defer_checkpoint_removal(removing_checkpoint)
+                        defer_checkpoint_cleanup(accelerator, args)
 
                         gc.collect()
                         torch.cuda.empty_cache()
                         torch.cuda.ipc_collect()
-                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         # Keep the checkpoint out of the progress bar rate: a minute-long save would
                         # otherwise land in the next step's interval and be shown as a slow step. The
                         # save also stages the whole state in host RAM (safetensors materializes every
@@ -1999,7 +1668,7 @@ def main():
                         # cache flushes run inside the same window.
                         with progress_bar.paused():
                             with restore_frozen_requires_grad(transformer, trainable_module_names, args.use_fsdp):
-                                accelerator.save_state(save_path)
+                                save_path = save_checkpoint(accelerator, args, global_step)
                             gc.collect()
                             torch.cuda.empty_cache()
                             torch.cuda.ipc_collect()
@@ -2063,9 +1732,8 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
         with restore_frozen_requires_grad(transformer, trainable_module_names, args.use_fsdp):
-            accelerator.save_state(save_path)
+            save_path = save_checkpoint(accelerator, args, global_step)
         logger.info(f"Saved state to {save_path}")
 
     accelerator.end_training()

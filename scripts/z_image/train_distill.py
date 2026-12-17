@@ -21,9 +21,7 @@ import json
 import logging
 import math
 import os
-import pickle
 import random
-import shutil
 import sys
 from functools import partial
 from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Tuple,
@@ -34,7 +32,6 @@ import diffusers
 import numpy as np
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 import transformers
 from accelerate import Accelerator, FullyShardedDataParallelPlugin
 from accelerate.logging import get_logger
@@ -44,7 +41,6 @@ from diffusers import DDIMScheduler, FlowMatchEulerDiscreteScheduler
 from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version, deprecate, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
-from packaging import version
 from PIL import Image
 from torch.utils.data import BatchSampler, Dataset, RandomSampler
 from torch.utils.tensorboard import SummaryWriter
@@ -59,11 +55,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
-                             ASPECT_RATIO_RANDOM_CROP_PROB,
-                             AspectRatioBatchImageVideoSampler,
-                             ImageVideoSampler, RandomSampler, TextDataset,
-                             get_closest_ratio)
+from videox_fun.data import (ASPECT_RATIO_512, ImageVideoSampler,
+                             RandomSampler, TextDataset)
 from videox_fun.dist import set_multi_gpus_devices, shard_model
 from videox_fun.models import (AutoencoderKL, AutoProcessor, AutoTokenizer,
                                CLIPImageProcessor,
@@ -72,42 +65,26 @@ from videox_fun.models import (AutoencoderKL, AutoProcessor, AutoTokenizer,
                                ZImageTransformer2DModel)
 from videox_fun.pipeline import ZImagePipeline
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup, register_checkpoint_hooks,
+                              resume_from_checkpoint, save_checkpoint,
+                              compute_dmd_loss, compute_mse_loss,
                               DiscreteSampling, PauseAwareTqdm,
                               RectifiedFlow_TrigFlowWrapper,
                               build_trainable_optimizer_groups,
                               calculate_dimensions,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision,
-                              convert_peft_lora_to_kohya_lora, create_network,
+                              create_network,
                               create_optimizer, get_image_latent,
                               get_image_to_video_latent,
                               initialize_training_seed, merge_lora,
                               parse_trainable_module_learning_rates,
                               sample_trigflow_timesteps, save_videos_grid,
+                              randomize_denoising_step_indices,
                               unmerge_lora)
 
 if is_wandb_available():
     import wandb
-
-def filter_kwargs(cls, kwargs):
-    import inspect
-    sig = inspect.signature(cls.__init__)
-    valid_params = set(sig.parameters.keys()) - {'self', 'cls'}
-    filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-    return filtered_kwargs
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
-
-def generate_timestep_with_lognorm(low, high, shape, device="cpu", generator=None):
-    u = torch.normal(mean=0.0, std=1.0, size=shape, device=device, generator=generator)
-    t = 1 / (1 + torch.exp(-u)) * (high - low) + low
-    return torch.clip(t.to(torch.int32), low, high - 1)
 
 def compute_empirical_mu(image_seq_len: int, num_steps: int) -> float:
     a1, b1 = 8.73809524e-05, 1.89833333
@@ -145,8 +122,7 @@ def encode_prompt(
     tokenizer = None,
     max_sequence_length: int = 512,
 ) -> List[torch.FloatTensor]:
-    if isinstance(prompt, str):
-        prompt = [prompt]
+    prompt = [prompt] if isinstance(prompt, str) else list(prompt)
 
     for i, prompt_item in enumerate(prompt):
         messages = [
@@ -939,66 +915,6 @@ def main():
                 param.requires_grad = True
                 break
 
-    # `accelerate` 0.16.0 will have better support for customized saving
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-
-                    safetensor_save_path = os.path.join(output_dir, f"diffusion_pytorch_model.safetensors")
-                    accelerate_state_dict = {k: v.to(dtype=weight_dtype) for k, v in accelerate_state_dict.items()}
-                    save_file(accelerate_state_dict, safetensor_save_path, metadata={"format": "pt"})
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-        else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                if accelerator.is_main_process:
-                    models[0].save_pretrained(os.path.join(output_dir, "transformer"))
-                    if not args.use_deepspeed:
-                        weights.pop()
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                for i in range(len(models)):
-                    # pop models so that they are not loaded again
-                    model = models.pop()
-
-                    # load diffusers style into model
-                    load_model = ZImageTransformer2DModel.from_pretrained(
-                        input_dir, subfolder="transformer",
-                        low_cpu_mem_usage=True,
-                    )
-                    model.register_to_config(**load_model.config)
-
-                    model.load_state_dict(load_model.state_dict())
-                    del load_model
-
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
-        accelerator_fake_score_transformer3d.register_save_state_pre_hook(save_model_hook)
-        accelerator_fake_score_transformer3d.register_load_state_pre_hook(load_model_hook)
 
     if args.gradient_checkpointing:
         generator_transformer3d.enable_gradient_checkpointing()
@@ -1049,28 +965,23 @@ def main():
     
     if args.enable_bucket:
         def collate_fn(examples):
-            new_examples = {}
-            new_examples["text"] = []
-            for example in examples:
-                new_examples["text"].append(example["text"])
+            new_examples = {"text": [example["text"] for example in examples]}
 
-            # Encode prompts when enable_text_encoder_in_dataloader=True
             if args.enable_text_encoder_in_dataloader:
                 prompt_embeds = encode_prompt(
-                    batch['text'], device="cpu",
-                    text_encoder=text_encoder, 
-                    tokenizer=tokenizer,
+                    new_examples["text"], device="cpu", text_encoder=text_encoder, tokenizer=tokenizer
                 )
+                new_examples["prompt_embeds"] = prompt_embeds
 
-                new_examples['prompt_embeds'] = prompt_embeds
-        
                 neg_prompt_embeds = encode_prompt(
-                    ["亮度过高，过曝，严重的色彩失真，低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲。"], device="cpu",
-                    text_encoder=text_encoder, 
+                    [
+                        "亮度过高，过曝，严重的色彩失真，低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲。"
+                    ],
+                    device="cpu",
+                    text_encoder=text_encoder,
                     tokenizer=tokenizer,
                 )
-
-                new_examples['neg_prompt_embeds'] = neg_prompt_embeds
+                new_examples["neg_prompt_embeds"] = neg_prompt_embeds
 
             return new_examples
         
@@ -1174,51 +1085,20 @@ def main():
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    global_step = 0
-    first_epoch = 0
 
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-
-            pkl_path = os.path.join(os.path.join(args.output_dir, path), "sampler_pos_start.pkl")
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            print(f"Load pkl from {pkl_path}. Get first_epoch = {first_epoch}.")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            fake_score_path = os.path.join(path, "fake_score")
-            accelerator.load_state(os.path.join(args.output_dir, path))
-            accelerator_fake_score_transformer3d.load_state(os.path.join(args.output_dir, fake_score_path))
-    else:
-        initial_global_step = 0
+    register_checkpoint_hooks(
+        accelerator, args, sampler=batch_sampler.sampler, get_epoch=lambda: epoch,
+        sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
+        model_cls=ZImageTransformer2DModel,
+        fake_score=accelerator_fake_score_transformer3d,
+    )
+    global_step, first_epoch = resume_from_checkpoint(
+        accelerator, args, num_update_steps_per_epoch, fake_score=accelerator_fake_score_transformer3d,
+    )
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
-        initial=initial_global_step,
+        initial=global_step,
         desc="Steps",
         # Only show the progress bar once on each machine.
         disable=not accelerator.is_local_main_process,
@@ -1396,58 +1276,7 @@ def main():
             sigmas = get_sigmas(timesteps, n_dim=x0.ndim, dtype=x0.dtype)
             return (1.0 - sigmas) * x0 + sigmas * noise
 
-    def randomize_denoising_step_indices(
-        denoising_step_indices_list,
-        train_sampling_steps,
-        torch_rng,
-        accelerator,
-        jitter_ratio=0.3,
-        tail_margin=1,
-    ):
-        indices = list(denoising_step_indices_list)
-        n = len(indices)
-        tail_margin = max(int(tail_margin), 1)
-
-        # The head stays fixed at the pure-noise start; the remaining steps jitter
-        # symmetrically around their base values so the expected schedule is unchanged.
-        result = [indices[0]]
-        for i in range(1, n):
-            gap_upper = indices[i - 1] - indices[i]
-            if i + 1 < n:
-                gap_lower = indices[i] - indices[i + 1]
-                max_jitter = int(min(gap_upper, gap_lower) * jitter_ratio)
-            else:
-                # Tail step: no lower neighbor (the base value sits at the clean end),
-                # so the jitter budget comes from the upward gap and the downward side
-                # is clamped by tail_margin. Keeping the tail off the schedule's cleanest
-                # position guarantees Decoupled DMD's tau_CA always has a cleaner slot.
-                max_jitter = int(gap_upper * jitter_ratio)
-
-            if max_jitter > 0:
-                # NB: torch_rng may live on CUDA while randint's default output is CPU;
-                # use the global CPU RNG here, the result is broadcast from rank 0 anyway.
-                jitter = torch.randint(
-                    -max_jitter, max_jitter + 1, (1,)
-                ).item()
-            else:
-                jitter = 0
-
-            value = indices[i] + jitter
-            # Strict monotonicity by construction (no post-hoc clamp repair).
-            value = min(value, result[i - 1] - 1)
-            if i == n - 1:
-                value = max(value, tail_margin)
-            result.append(value)
-
-        result = [max(1, min(train_sampling_steps, x)) for x in result]
-        result = torch.tensor(result)
-
-        if dist.is_initialized():
-            result = result.to(accelerator.device)
-            dist.broadcast(result, src=0)
-            result = result.cpu()
-        return result
-
+    epoch = first_epoch
     for epoch in range(first_epoch, args.num_train_epochs):
         train_dmd_loss = 0.0
         # Number of generator backward contributions since the last log flush; the
@@ -1503,8 +1332,12 @@ def main():
                         text_encoder.to(accelerator.device)
 
                 if args.enable_text_encoder_in_dataloader:
-                    prompt_embeds = batch['prompt_embeds'].to(dtype=weight_dtype, device=accelerator.device)
-                    neg_prompt_embeds = batch['neg_prompt_embeds'].to(dtype=weight_dtype, device=accelerator.device)
+                    prompt_embeds = [
+                        embed.to(dtype=weight_dtype, device=accelerator.device) for embed in batch["prompt_embeds"]
+                    ]
+                    neg_prompt_embeds = [
+                        embed.to(dtype=weight_dtype, device=accelerator.device) for embed in batch["neg_prompt_embeds"]
+                    ]
                 else:
                     with torch.no_grad():
                         prompt_embeds = encode_prompt(
@@ -1533,11 +1366,8 @@ def main():
                 
                 if getattr(args, 'randomize_step_indices', False):
                     random_indices = randomize_denoising_step_indices(
-                        args.denoising_step_indices_list,
-                        args.train_sampling_steps,
-                        torch_rng,
-                        accelerator,
-                        jitter_ratio=getattr(args, 'index_jitter_ratio', 0.30),
+                        args.denoising_step_indices_list, args.train_sampling_steps,
+                        device=accelerator.device,
                     )
                 else:
                     random_indices = torch.tensor(args.denoising_step_indices_list)
@@ -1557,11 +1387,8 @@ def main():
                 
                 if getattr(args, 'randomize_step_indices', False):
                     random_indices = randomize_denoising_step_indices(
-                        args.denoising_step_indices_list,
-                        args.train_sampling_steps,
-                        torch_rng,
-                        accelerator,
-                        jitter_ratio=getattr(args, 'index_jitter_ratio', 0.30),
+                        args.denoising_step_indices_list, args.train_sampling_steps,
+                        device=accelerator.device,
                     )
                 else:
                     random_indices = torch.tensor(args.denoising_step_indices_list)
@@ -1693,16 +1520,9 @@ def main():
                             real_score_main = real_score_main_cond
 
                     # DMD loss
-                    fake_to_real_grad = fake_score_main - real_score_main
-                    generator_to_real_norm = generator_pred - real_score_main
-                    normalizer = torch.abs(generator_to_real_norm).mean(dim=[1, 2, 3, 4], keepdim=True).clip(min=1e-5)
-                    fake_to_real_grad = fake_to_real_grad / normalizer
-                    fake_to_real_grad = torch.nan_to_num(fake_to_real_grad)
-
-                    dmd_loss = 0.5 * F.mse_loss(
-                        generator_pred.double(),
-                        (generator_pred.double() - fake_to_real_grad.double()).detach(),
-                        reduction="mean"
+                    dmd_loss = compute_dmd_loss(
+                        generator_pred, fake_score_main, real_score_main,
+                        normalizer_floor=1e-5,
                     )
                     avg_dmd_loss = accelerator.gather(dmd_loss.repeat(args.train_batch_size)).mean()
                     train_dmd_loss += avg_dmd_loss.item()
@@ -1784,18 +1604,6 @@ def main():
                         trigflow_scaling=scaling
                     )
 
-                def custom_mse_loss(noise_pred, target, weighting=None, threshold=50):
-                    noise_pred = noise_pred.float()
-                    target = target.float()
-                    diff = noise_pred - target
-                    mse_loss = F.mse_loss(noise_pred, target, reduction='none')
-                    mask = (diff.abs() <= threshold).float()
-                    masked_loss = mse_loss * mask
-                    if weighting is not None:
-                        masked_loss = masked_loss * weighting
-                    final_loss = masked_loss.mean()
-                    return final_loss
-
                 # Compute weighting based on sin(t) (following rCM)
                 if getattr(args, 'use_trigflow', False):
                     ndim = fake_score_denoised_input.ndim
@@ -1814,7 +1622,7 @@ def main():
                 else:
                     weighting = None
                 
-                denoising_loss = custom_mse_loss(
+                denoising_loss = compute_mse_loss(
                     fake_score_pred, 
                     fake_score_denoised_pred,
                     weighting=weighting
@@ -1850,44 +1658,23 @@ def main():
 
                 if global_step % args.checkpointing_steps == 0:
                     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                        accelerator.videox_checkpoint_grouped = True
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                )
-                                logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                for removing_checkpoint in removing_checkpoints:
-                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                    accelerator.defer_checkpoint_removal(removing_checkpoint)
+                        defer_checkpoint_cleanup(accelerator, args)
 
                         gc.collect()
                         torch.cuda.empty_cache()
                         torch.cuda.ipc_collect()
-                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         # Keep the checkpoint out of the progress bar rate: a minute-long save would
                         # otherwise land in the next step's interval and be shown as a slow step. The
                         # save also stages the whole state in host RAM (safetensors materializes every
                         # tensor as bytes) and leaves the freed blocks in the allocator caches, so the
                         # cache flushes run inside the same window.
                         with progress_bar.paused():
-                            fake_score_save_path = os.path.join(save_path, "fake_score")
-                            accelerator.save_state(save_path)
-                            accelerator_fake_score_transformer3d.save_state(fake_score_save_path)
+                            save_path = save_checkpoint(
+                                accelerator, args, global_step, fake_score=accelerator_fake_score_transformer3d,
+                            )
                             gc.collect()
                             torch.cuda.empty_cache()
                             torch.cuda.ipc_collect()
-                        accelerator.finish_checkpoint_removals(save_path)
                         logger.info(f"Saved state to {save_path}")
 
                 if args.validation_prompts is not None and global_step % args.validation_steps == 0:
@@ -1933,11 +1720,9 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        accelerator.videox_checkpoint_grouped = True
-        accelerator.save_state(save_path)
-        accelerator_fake_score_transformer3d.save_state(os.path.join(save_path, "fake_score"))
-        accelerator.finish_checkpoint_removals(save_path)
+        save_path = save_checkpoint(
+            accelerator, args, global_step, fake_score=accelerator_fake_score_transformer3d,
+        )
         logger.info(f"Saved state to {save_path}")
 
     accelerator.end_training()

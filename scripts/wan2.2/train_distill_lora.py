@@ -22,8 +22,6 @@ import json
 import logging
 import math
 import os
-import pickle
-import shutil
 import sys
 
 import accelerate
@@ -48,14 +46,12 @@ from diffusers.utils import check_min_version, deprecate, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
 from einops import rearrange
 from omegaconf import OmegaConf
-from packaging import version
 from PIL import Image
 from torch.distributed.fsdp.fully_sharded_data_parallel import (
     FullOptimStateDictConfig, FullStateDictConfig, ShardedOptimStateDictConfig,
     ShardedStateDictConfig)
 from torch.utils.data import BatchSampler, Dataset, RandomSampler
 from torch.utils.tensorboard import SummaryWriter
-from torchvision import transforms
 from transformers import AutoTokenizer
 from transformers.utils import ContextManagers
 
@@ -66,113 +62,64 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
-                             ASPECT_RATIO_RANDOM_CROP_PROB,
+from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoDataset, ImageVideoSampler,
-                             RandomSampler, TextDataset, get_closest_ratio,
-                             get_random_mask)
+                             RandomSampler, TextDataset, crop_video_batch,
+                             get_sample_transform, get_video_sample_length,
+                             get_length_to_frame_num, get_random_mask,
+                             get_video_sample_size, resize_mask, tile_batch,
+                             to_pixel_values)
 from videox_fun.models import (AutoencoderKLWan, AutoencoderKLWan3_8,
                                CLIPModel, Wan2_2Transformer3DModel,
                                WanT5EncoderModel)
 from videox_fun.pipeline import (Wan2_2I2VPipeline, Wan2_2Pipeline,
                                  Wan2_2TI2VPipeline)
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup, register_checkpoint_hooks,
+                              resume_from_checkpoint, save_checkpoint,
+                              compute_dmd_loss, compute_flow_matching_loss, compute_mse_loss,
                               DiscreteSampling, PauseAwareTqdm,
                               apply_trainable_module_learning_rates,
                               calculate_dimensions,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision,
-                              convert_peft_lora_to_kohya_lora, create_network,
+                              create_network,
                               create_optimizer, get_image_latent,
+                              filter_kwargs,
                               get_image_to_video_latent,
                               initialize_training_seed, merge_lora,
                               parse_trainable_module_learning_rates,
-                              save_videos_grid, unmerge_lora)
+                              randomize_denoising_step_indices,
+                              save_videos_grid, unmerge_lora,
+                              save_sanity_check)
 
 if is_wandb_available():
     import wandb
 
 
-def filter_kwargs(cls, kwargs):
-    import inspect
-    sig = inspect.signature(cls.__init__)
-    valid_params = set(sig.parameters.keys()) - {'self', 'cls'}
-    filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-    return filtered_kwargs
-
-def get_random_downsample_ratio(sample_size, image_ratio=[],
-                                all_choices=False, rng=None):
-    def _create_special_list(length):
-        if length == 1:
-            return [1.0]
-        if length >= 2:
-            first_element = 0.75
-            remaining_sum = 1.0 - first_element
-            other_elements_value = remaining_sum / (length - 1)
-            special_list = [first_element] + [other_elements_value] * (length - 1)
-            return special_list
-            
-    if sample_size >= 1536:
-        number_list = [1, 1.25, 1.5, 2, 2.5, 3] + image_ratio 
-    elif sample_size >= 1024:
-        number_list = [1, 1.25, 1.5, 2] + image_ratio
-    elif sample_size >= 768:
-        number_list = [1, 1.25, 1.5] + image_ratio
-    elif sample_size >= 512:
-        number_list = [1] + image_ratio
-    else:
-        number_list = [1]
-
-    if all_choices:
-        return number_list
-
-    number_list_prob = np.array(_create_special_list(len(number_list)))
-    if rng is None:
-        return np.random.choice(number_list, p = number_list_prob)
-    else:
-        return rng.choice(number_list, p = number_list_prob)
-
-def resize_mask(mask, latent, process_first_frame_only=True):
-    latent_size = latent.size()
-    batch_size, channels, num_frames, height, width = mask.shape
-
-    if process_first_frame_only:
-        target_size = list(latent_size[2:])
-        target_size[0] = 1
-        first_frame_resized = F.interpolate(
-            mask[:, :, 0:1, :, :],
-            size=target_size,
-            mode='trilinear',
-            align_corners=False
-        )
-        
-        target_size = list(latent_size[2:])
-        target_size[0] = target_size[0] - 1
-        if target_size[0] != 0:
-            remaining_frames_resized = F.interpolate(
-                mask[:, :, 1:, :, :],
-                size=target_size,
-                mode='trilinear',
-                align_corners=False
-            )
-            resized_mask = torch.cat([first_frame_resized, remaining_frames_resized], dim=2)
-        else:
-            resized_mask = first_frame_resized
-    else:
-        target_size = list(latent_size[2:])
-        resized_mask = F.interpolate(
-            mask,
-            size=target_size,
-            mode='trilinear',
-            align_corners=False
-        )
-    return resized_mask
-
 # Will error if the minimal version of diffusers is not installed. Remove at your own risks.
 check_min_version("0.18.0.dev0")
 
 logger = get_logger(__name__, log_level="INFO")
+
+
+DEFAULT_NEGATIVE_PROMPT = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+
+
+@torch.no_grad()
+def encode_prompt(prompt, tokenizer, text_encoder, max_length, device):
+    prompt_ids = tokenizer(
+        prompt, max_length=max_length, padding="max_length", truncation=True,
+        add_special_tokens=True, return_tensors="pt",
+    )
+    input_ids = prompt_ids.input_ids.to(device)
+    attention_mask = prompt_ids.attention_mask.to(device)
+    seq_lens = prompt_ids.attention_mask.gt(0).sum(dim=1).tolist()
+    prompt_embeds = text_encoder(input_ids, attention_mask=attention_mask)[0]
+    prompt_embeds = [embed[:length] for embed, length in zip(prompt_embeds, seq_lens)]
+    return prompt_embeds, attention_mask
+
 
 def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, config, accelerator, weight_dtype, global_step):
     try:
@@ -252,6 +199,13 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
 
                     video_length = int((args.video_sample_n_frames - 1) // vae.config.temporal_compression_ratio * vae.config.temporal_compression_ratio) + 1 if args.video_sample_n_frames != 1 else 1
                     input_video, input_video_mask, _ = get_image_to_video_latent(args.validation_paths[i], None, video_length=video_length, sample_size=[height, width])
+                    sampling_kwargs = {}
+                    if args.train_mode == "ti2v":
+                        sampling_kwargs = dict(
+                            stochastic_sampling=True,
+                            timesteps=args.denoising_step_indices_list,
+                            shift=scheduler.config.shift,
+                        )
                     sample = pipeline(
                         args.validation_prompts[i],
                         num_frames = video_length,
@@ -262,7 +216,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
 
                         video        = input_video,
                         mask_video   = input_video_mask,
-                        num_inference_steps = 4,
+                        num_inference_steps = len(args.denoising_step_indices_list) if sampling_kwargs else 4,
+                        **sampling_kwargs,
                         guidance_scale      = 1.0,
                         boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900)
                     ).videos
@@ -315,19 +270,6 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
         transformer3d.to(accelerator.device)
         if not args.enable_text_encoder_in_dataloader:
             text_encoder.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
-
-def generate_timestep_with_lognorm(low, high, shape, device="cpu", generator=None):
-    u = torch.normal(mean=0.0, std=1.0, size=shape, device=device, generator=generator)
-    t = 1 / (1 + torch.exp(-u)) * (high - low) + low
-    return torch.clip(t.to(torch.int32), low, high - 1)
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
@@ -1093,8 +1035,7 @@ def main():
 
     # Lora will work with this...
     if args.use_peft_lora:
-        from peft import (LoraConfig, get_peft_model_state_dict,
-                          inject_adapter_in_model)
+        from peft import LoraConfig, inject_adapter_in_model
         lora_config = LoraConfig(r=args.rank, lora_alpha=args.network_alpha, target_modules=args.target_name.split(","))
         generator_transformer3d = inject_adapter_in_model(lora_config, generator_transformer3d)
 
@@ -1189,79 +1130,6 @@ def main():
         print(f"missing keys: {len(m)}, unexpected keys: {len(u)}")
         assert len(u) == 0
     
-    # `accelerate` 0.16.0 will have better support for customized saving
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model.safetensors")
-                    if args.use_peft_lora:
-                        network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(models[-1]), accelerate_state_dict)
-                        network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                        safetensor_kohya_format_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors")
-                        save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                    else:
-                        network_state_dict = {}
-                        for key in accelerate_state_dict:
-                            if "network" in key:
-                                network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key]
-                    network_state_dict = {k: v.float() if v.is_floating_point() else v for k, v in network_state_dict.items()}
-                    save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt", **({"peft_lora_alpha": str(args.network_alpha)} if getattr(args, "use_peft_lora", False) else {})})
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model.safetensors")
-                    if args.use_peft_lora:
-                        network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(models[-1]), accelerate_state_dict)
-                        network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                        safetensor_kohya_format_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors")
-                        save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                    else:
-                        network_state_dict = {}
-                        for key in accelerate_state_dict:
-                            if "network" in key:
-                                network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key]
-                    network_state_dict = {k: v.float() if v.is_floating_point() else v for k, v in network_state_dict.items()}
-                    save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt", **({"peft_lora_alpha": str(args.network_alpha)} if getattr(args, "use_peft_lora", False) else {})})
-
-                    if not args.use_deepspeed:
-                        for _ in range(len(weights)):
-                            weights.pop()
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
-
-        accelerator_fake_score_transformer3d.register_save_state_pre_hook(save_model_hook)
-        accelerator_fake_score_transformer3d.register_load_state_pre_hook(load_model_hook)
 
     if args.gradient_checkpointing:
         generator_transformer3d.enable_gradient_checkpointing()
@@ -1282,19 +1150,15 @@ def main():
 
     if args.use_peft_lora:
         logging.info("Add peft parameters")
-        trainable_params = list(filter(lambda p: p.requires_grad, generator_transformer3d.parameters()))
         trainable_params_optim = list(filter(lambda p: p.requires_grad, generator_transformer3d.parameters()))
 
         logging.info("Add fake score peft parameters")
-        fake_trainable_params = list(filter(lambda p: p.requires_grad, fake_score_transformer3d.parameters()))
         fake_trainable_params_optim = list(filter(lambda p: p.requires_grad, fake_score_transformer3d.parameters()))
     else:
         logging.info("Add network parameters")
-        trainable_params = list(filter(lambda p: p.requires_grad, network.parameters()))
         trainable_params_optim = network.prepare_optimizer_params(args.learning_rate / 2, args.learning_rate, args.learning_rate)
 
         logging.info("Add fake_score_network parameters")
-        fake_trainable_params = list(filter(lambda p: p.requires_grad, fake_score_network.parameters()))
         fake_trainable_params_optim = fake_score_network.prepare_optimizer_params(args.learning_rate_critic / 2, args.learning_rate_critic, args.learning_rate_critic)
 
     trainable_params_optim = apply_trainable_module_learning_rates(
@@ -1330,26 +1194,12 @@ def main():
             image_sample_size=args.image_sample_size,
             text_drop_ratio=0.0,
             enable_bucket=args.enable_bucket, enable_inpaint=True if args.train_mode != "normal" else False,
+            inpaint_image_start_only=args.train_mode == "ti2v",
         )
     else:
         train_dataset = TextDataset(
             args.train_data_meta
         )
-
-    def get_length_to_frame_num(token_length):
-        if args.image_sample_size > args.video_sample_size:
-            sample_sizes = list(range(args.video_sample_size, args.image_sample_size + 1, 128))
-
-            if sample_sizes[-1] != args.image_sample_size:
-                sample_sizes.append(args.image_sample_size)
-        else:
-            sample_sizes = [args.image_sample_size]
-        
-        length_to_frame_num = {
-            sample_size: min(token_length / sample_size / sample_size, args.video_sample_n_frames) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 1 for sample_size in sample_sizes
-        }
-
-        return length_to_frame_num
 
     if args.enable_bucket and need_real_video:
         aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
@@ -1361,197 +1211,70 @@ def main():
         )
 
         def collate_fn(examples):
-            # Get token length
-            target_token_length = args.video_sample_n_frames * args.token_sample_size * args.token_sample_size
-            length_to_frame_num = get_length_to_frame_num(target_token_length)
+            closest_size, batch_video_length = get_video_sample_size(
+                examples,
+                args.video_sample_size,
+                args.video_sample_n_frames,
+                sample_n_frames_bucket_interval,
+                image_size=args.image_sample_size,
+                token_size=args.token_sample_size if args.training_with_video_token_length else None,
+                random_hw_adapt=args.random_hw_adapt,
+                fixed_size=args.fix_sample_size,
+                random_crop=args.random_ratio_crop,
+                crop_rng=rng,
+                rng=rng,
+                original_size_prob=0.75,
+                multiple=spatial_compression_ratio * 2,
+            )
+            batch_video_length = get_video_sample_length(
+                examples, batch_video_length, sample_n_frames_bucket_interval
+            )
 
-            # Create new output
-            new_examples                 = {}
-            new_examples["target_token_length"] = target_token_length
-            new_examples["pixel_values"] = []
-            new_examples["text"]         = []
-            # Used in Inpaint mode 
+            new_examples                        = {"pixel_values": []}
+            new_examples["text"]                = [example["text"] for example in examples]
+            new_examples["target_token_length"] = args.video_sample_n_frames * args.token_sample_size ** 2
+
             if args.train_mode != "normal":
-                new_examples["mask_pixel_values"] = []
-                new_examples["mask"] = []
+                new_examples["mask"]              = []
                 new_examples["clip_pixel_values"] = []
 
-            # Get downsample ratio in image and videos
-            pixel_value     = examples[0]["pixel_values"]
-            data_type       = examples[0]["data_type"]
-            f, h, w, c      = np.shape(pixel_value)
-            if data_type == 'image':
-                random_downsample_ratio = 1 if not args.random_hw_adapt else get_random_downsample_ratio(args.image_sample_size, image_ratio=[args.image_sample_size / args.video_sample_size], rng=rng)
-
-                aspect_ratio_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-                aspect_ratio_random_crop_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_RANDOM_CROP_512[key]] for key in ASPECT_RATIO_RANDOM_CROP_512.keys()}
-                
-                batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-            else:
-                if args.random_hw_adapt:
-                    if args.training_with_video_token_length:
-                        local_min_size = np.min(np.array([np.mean(np.array([np.shape(example["pixel_values"])[1], np.shape(example["pixel_values"])[2]])) for example in examples]))
-                        # The video will be resized to a lower resolution than its own.
-                        choice_list = [length for length in list(length_to_frame_num.keys()) if length < local_min_size * 1.25]
-                        if len(choice_list) == 0:
-                            choice_list = list(length_to_frame_num.keys())
-                        if rng is None:
-                            local_video_sample_size = np.random.choice(choice_list)
-                        else:
-                            local_video_sample_size = rng.choice(choice_list)
-                        batch_video_length = length_to_frame_num[local_video_sample_size]
-                        random_downsample_ratio = args.video_sample_size / local_video_sample_size
-                    else:
-                        random_downsample_ratio = get_random_downsample_ratio(
-                                args.video_sample_size, rng=rng)
-                        batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-                else:
-                    random_downsample_ratio = 1
-                    batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-
-                aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-                aspect_ratio_random_crop_sample_size = {key : [x / 512 * args.video_sample_size / random_downsample_ratio for x in ASPECT_RATIO_RANDOM_CROP_512[key]] for key in ASPECT_RATIO_RANDOM_CROP_512.keys()}
-
-            if args.fix_sample_size is not None:
-                fix_sample_size = [int(x / spatial_compression_ratio / 2) * spatial_compression_ratio * 2 for x in args.fix_sample_size]
-            elif args.random_ratio_crop:
-                if rng is None:
-                    random_sample_size = aspect_ratio_random_crop_sample_size[
-                        np.random.choice(list(aspect_ratio_random_crop_sample_size.keys()), p = ASPECT_RATIO_RANDOM_CROP_PROB)
-                    ]
-                else:
-                    random_sample_size = aspect_ratio_random_crop_sample_size[
-                        rng.choice(list(aspect_ratio_random_crop_sample_size.keys()), p = ASPECT_RATIO_RANDOM_CROP_PROB)
-                    ]
-                random_sample_size = [int(x / spatial_compression_ratio / 2) * spatial_compression_ratio * 2 for x in random_sample_size]
-            else:
-                closest_size, closest_ratio = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
-                closest_size = [int(x / spatial_compression_ratio / 2) * spatial_compression_ratio * 2 for x in closest_size]
-
-            min_example_length = min(
-                [example["pixel_values"].shape[0] for example in examples]
-            )
-            batch_video_length = int(min(batch_video_length, min_example_length))
-            
-            # Magvae needs the number of frames to be 4n + 1.
-            batch_video_length = (batch_video_length - 1) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 1
-
-            if batch_video_length <= 0:
-                batch_video_length = 1
-
             for example in examples:
-                if args.fix_sample_size is not None:
-                    # To 0~1
-                    pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                    pixel_values = pixel_values / 255.
+                source_size = (
+                    example["pixel_values"].shape[1:3]
+                    if args.random_ratio_crop
+                    else examples[0]["pixel_values"].shape[1:3]
+                )
+                transform = get_sample_transform(
+                    closest_size,
+                    source_size,
+                    fixed=args.fix_sample_size is not None,
+                    random_crop=args.random_ratio_crop,
+                )
 
-                    # Get adapt hw for resize
-                    fix_sample_size = list(map(lambda x: int(x), fix_sample_size))
-                    transform = transforms.Compose([
-                        transforms.Resize(fix_sample_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                        transforms.CenterCrop(fix_sample_size),
-                        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                    ])
-                elif args.random_ratio_crop:
-                    # To 0~1
-                    pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                    pixel_values = pixel_values / 255.
-
-                    # Get adapt hw for resize
-                    b, c, h, w = pixel_values.size()
-                    th, tw = random_sample_size
-                    if th / tw > h / w:
-                        nh = int(th)
-                        nw = int(w / h * nh)
-                    else:
-                        nw = int(tw)
-                        nh = int(h / w * nw)
-                    
-                    transform = transforms.Compose([
-                        transforms.Resize([nh, nw]),
-                        transforms.CenterCrop([int(x) for x in random_sample_size]),
-                        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                    ])
-                else:
-                    # To 0~1
-                    pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                    pixel_values = pixel_values / 255.
-
-                    # Get adapt hw for resize
-                    closest_size = list(map(lambda x: int(x), closest_size))
-                    if closest_size[0] / h > closest_size[1] / w:
-                        resize_size = closest_size[0], int(w * closest_size[0] / h)
-                    else:
-                        resize_size = int(h * closest_size[1] / w), closest_size[1]
-                    
-                    transform = transforms.Compose([
-                        transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                        transforms.CenterCrop(closest_size),
-                        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                    ])
-                
-                new_examples["pixel_values"].append(transform(pixel_values)[:batch_video_length])
-                new_examples["text"].append(example["text"])
+                pixel_values = transform(to_pixel_values(example["pixel_values"]))[:batch_video_length]
+                new_examples["pixel_values"].append(pixel_values)
 
                 if args.train_mode != "normal":
-                    mask = get_random_mask(new_examples["pixel_values"][-1].size(), image_start_only=True)
-                    mask_pixel_values = new_examples["pixel_values"][-1] * (1 - mask) 
-                    # Wan 2.1 use 0 for masked pixels
-                    # + torch.ones_like(new_examples["pixel_values"][-1]) * -1 * mask
-                    new_examples["mask_pixel_values"].append(mask_pixel_values)
-                    new_examples["mask"].append(mask)
-                    
-                    clip_pixel_values = new_examples["pixel_values"][-1][0].permute(1, 2, 0).contiguous()
-                    clip_pixel_values = (clip_pixel_values * 0.5 + 0.5) * 255
-                    new_examples["clip_pixel_values"].append(clip_pixel_values)
+                    new_examples["mask"].append(get_random_mask(pixel_values.size(), image_start_only=True))
+                    clip_pixel_values = pixel_values[0].permute(1, 2, 0).contiguous()
+                    new_examples["clip_pixel_values"].append((clip_pixel_values * 0.5 + 0.5) * 255)
 
-            # Limit the number of frames to the same
-            new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
+            new_examples["pixel_values"] = torch.stack(new_examples["pixel_values"])
+
             if args.train_mode != "normal":
-                new_examples["mask_pixel_values"] = torch.stack([example for example in new_examples["mask_pixel_values"]])
-                new_examples["mask"] = torch.stack([example for example in new_examples["mask"]])
-                new_examples["clip_pixel_values"] = torch.stack([example for example in new_examples["clip_pixel_values"]])
+                new_examples["mask"]              = torch.stack(new_examples["mask"])
+                new_examples["clip_pixel_values"] = torch.stack(new_examples["clip_pixel_values"])
+                new_examples["mask_pixel_values"] = new_examples["pixel_values"] * (1 - new_examples["mask"])
 
-            # Encode prompts when enable_text_encoder_in_dataloader=True
             if args.enable_text_encoder_in_dataloader:
-                prompt_ids = tokenizer(
-                    new_examples['text'], 
-                    max_length=args.tokenizer_max_length, 
-                    padding="max_length", 
-                    add_special_tokens=True, 
-                    truncation=True, 
-                    return_tensors="pt"
+                new_examples["encoder_hidden_states"], new_examples["encoder_attention_mask"] = encode_prompt(
+                    new_examples["text"], tokenizer, text_encoder, args.tokenizer_max_length, "cpu",
                 )
-                text_input_ids = prompt_ids.input_ids
-                prompt_attention_mask = prompt_ids.attention_mask
 
-                seq_lens = prompt_attention_mask.gt(0).sum(dim=1).long()
-                prompt_embeds = text_encoder(text_input_ids.to("cpu"), attention_mask=prompt_attention_mask.to("cpu"))[0]
-                prompt_embeds = [u[:v] for u, v in zip(prompt_embeds, seq_lens)]
-
-                new_examples['encoder_attention_mask'] = prompt_ids.attention_mask
-                new_examples['encoder_hidden_states'] = prompt_embeds
-        
-                neg_txt = [
-                    "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走" for text in batch['text']
-                ]
-                neg_prompt_ids = tokenizer(
-                    neg_txt, 
-                    max_length=args.tokenizer_max_length, 
-                    padding="max_length", 
-                    add_special_tokens=True, 
-                    truncation=True, 
-                    return_tensors="pt"
+                new_examples["neg_encoder_hidden_states"], new_examples["neg_encoder_attention_mask"] = encode_prompt(
+                    [DEFAULT_NEGATIVE_PROMPT] * len(new_examples["text"]),
+                    tokenizer, text_encoder, args.tokenizer_max_length, "cpu",
                 )
-                neg_text_input_ids = neg_prompt_ids.input_ids
-                neg_prompt_attention_mask = neg_prompt_ids.attention_mask
-
-                neg_seq_lens = neg_prompt_attention_mask.gt(0).sum(dim=1).long()
-                neg_prompt_embeds = text_encoder(neg_text_input_ids.to("cpu"), attention_mask=neg_prompt_attention_mask.to("cpu"))[0]
-                neg_prompt_embeds = [u[:v] for u, v in zip(neg_prompt_embeds, neg_seq_lens)]
-
-                new_examples['neg_encoder_attention_mask'] = neg_prompt_ids.attention_mask
-                new_examples['neg_encoder_hidden_states'] = neg_prompt_embeds
 
             return new_examples
         
@@ -1565,51 +1288,17 @@ def main():
         )
     elif not need_real_video:
         def collate_fn(examples):
-            new_examples = {}
-            new_examples["text"] = []
-            for example in examples:
-                new_examples["text"].append(example["text"])
+            new_examples = {"text": [example["text"] for example in examples]}
 
-            # Encode prompts when enable_text_encoder_in_dataloader=True
             if args.enable_text_encoder_in_dataloader:
-                prompt_ids = tokenizer(
-                    new_examples['text'], 
-                    max_length=args.tokenizer_max_length, 
-                    padding="max_length", 
-                    add_special_tokens=True, 
-                    truncation=True, 
-                    return_tensors="pt"
+                new_examples["encoder_hidden_states"], new_examples["encoder_attention_mask"] = encode_prompt(
+                    new_examples["text"], tokenizer, text_encoder, args.tokenizer_max_length, "cpu",
                 )
-                text_input_ids = prompt_ids.input_ids
-                prompt_attention_mask = prompt_ids.attention_mask
 
-                seq_lens = prompt_attention_mask.gt(0).sum(dim=1).long()
-                prompt_embeds = text_encoder(text_input_ids.to("cpu"), attention_mask=prompt_attention_mask.to("cpu"))[0]
-                prompt_embeds = [u[:v] for u, v in zip(prompt_embeds, seq_lens)]
-
-                new_examples['encoder_attention_mask'] = prompt_ids.attention_mask
-                new_examples['encoder_hidden_states'] = prompt_embeds
-        
-                neg_txt = [
-                    "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走" for text in batch['text']
-                ]
-                neg_prompt_ids = tokenizer(
-                    neg_txt, 
-                    max_length=args.tokenizer_max_length, 
-                    padding="max_length", 
-                    add_special_tokens=True, 
-                    truncation=True, 
-                    return_tensors="pt"
+                new_examples["neg_encoder_hidden_states"], new_examples["neg_encoder_attention_mask"] = encode_prompt(
+                    [DEFAULT_NEGATIVE_PROMPT] * len(new_examples["text"]),
+                    tokenizer, text_encoder, args.tokenizer_max_length, "cpu",
                 )
-                neg_text_input_ids = neg_prompt_ids.input_ids
-                neg_prompt_attention_mask = neg_prompt_ids.attention_mask
-
-                neg_seq_lens = neg_prompt_attention_mask.gt(0).sum(dim=1).long()
-                neg_prompt_embeds = text_encoder(neg_text_input_ids.to("cpu"), attention_mask=neg_prompt_attention_mask.to("cpu"))[0]
-                neg_prompt_embeds = [u[:v] for u, v in zip(neg_prompt_embeds, neg_seq_lens)]
-
-                new_examples['neg_encoder_attention_mask'] = neg_prompt_ids.attention_mask
-                new_examples['neg_encoder_hidden_states'] = neg_prompt_embeds
 
             return new_examples
         
@@ -1729,61 +1418,20 @@ def main():
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    global_step = 0
-    first_epoch = 0
 
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-
-            pkl_path = os.path.join(os.path.join(args.output_dir, path), "sampler_pos_start.pkl")
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            print(f"Load pkl from {pkl_path}. Get first_epoch = {first_epoch}.")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            fake_score_path = os.path.join(path, "fake_score")
-            accelerator.load_state(os.path.join(args.output_dir, path))
-            accelerator_fake_score_transformer3d.load_state(os.path.join(args.output_dir, fake_score_path))
-    else:
-        initial_global_step = 0
-
-    # function for saving/removing
-    def save_model(ckpt_file, unwrapped_nw):
-        os.makedirs(args.output_dir, exist_ok=True)
-        accelerator.print(f"\nsaving checkpoint: {ckpt_file}")
-        if isinstance(unwrapped_nw, dict):
-            from safetensors.torch import save_file
-            save_file(unwrapped_nw, ckpt_file, metadata={"format": "pt", "peft_lora_alpha": str(args.network_alpha)})
-            return ckpt_file
-        unwrapped_nw.save_weights(ckpt_file, weight_dtype, None)
+    register_checkpoint_hooks(
+        accelerator, args, sampler=batch_sampler.sampler, get_epoch=lambda: epoch,
+        sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
+        is_lora=True,
+        fake_score=accelerator_fake_score_transformer3d,
+    )
+    global_step, first_epoch = resume_from_checkpoint(
+        accelerator, args, num_update_steps_per_epoch, fake_score=accelerator_fake_score_transformer3d,
+    )
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
-        initial=initial_global_step,
+        initial=global_step,
         desc="Steps",
         # Only show the progress bar once on each machine.
         disable=not accelerator.is_local_main_process,
@@ -1819,58 +1467,7 @@ def main():
         # The student timesteps are the denoising-step sigmas of the shift schedule (normalized RF times).
         dfd_student_timesteps = noise_scheduler.timesteps[args.train_sampling_steps - torch.tensor(args.denoising_step_indices_list)].to(accelerator.device) / 1000
 
-    def randomize_denoising_step_indices(
-        denoising_step_indices_list,
-        train_sampling_steps,
-        torch_rng,
-        accelerator,
-        jitter_ratio=0.3,
-        tail_margin=1,
-    ):
-        indices = list(denoising_step_indices_list)
-        n = len(indices)
-        tail_margin = max(int(tail_margin), 1)
-
-        # The head stays fixed at the pure-noise start; the remaining steps jitter
-        # symmetrically around their base values so the expected schedule is unchanged.
-        result = [indices[0]]
-        for i in range(1, n):
-            gap_upper = indices[i - 1] - indices[i]
-            if i + 1 < n:
-                gap_lower = indices[i] - indices[i + 1]
-                max_jitter = int(min(gap_upper, gap_lower) * jitter_ratio)
-            else:
-                # Tail step: no lower neighbor (the base value sits at the clean end),
-                # so the jitter budget comes from the upward gap and the downward side
-                # is clamped by tail_margin. Keeping the tail off the schedule's cleanest
-                # position guarantees Decoupled DMD's tau_CA always has a cleaner slot.
-                max_jitter = int(gap_upper * jitter_ratio)
-
-            if max_jitter > 0:
-                # NB: torch_rng may live on CUDA while randint's default output is CPU;
-                # use the global CPU RNG here, the result is broadcast from rank 0 anyway.
-                jitter = torch.randint(
-                    -max_jitter, max_jitter + 1, (1,)
-                ).item()
-            else:
-                jitter = 0
-
-            value = indices[i] + jitter
-            # Strict monotonicity by construction (no post-hoc clamp repair).
-            value = min(value, result[i - 1] - 1)
-            if i == n - 1:
-                value = max(value, tail_margin)
-            result.append(value)
-
-        result = [max(1, min(train_sampling_steps, x)) for x in result]
-        result = torch.tensor(result)
-
-        if dist.is_initialized():
-            result = result.to(accelerator.device)
-            dist.broadcast(result, src=0)
-            result = result.cpu()
-        return result
-
+    epoch = first_epoch
     for epoch in range(first_epoch, args.num_train_epochs):
         train_dmd_loss = 0.0
         # Number of generator backward contributions since the last log flush; the
@@ -1886,114 +1483,31 @@ def main():
             dfd_active = args.dfd and global_step >= args.dfd_start_step
 
             # Data batch sanity check
-            if args.train_mode != "normal" and epoch == first_epoch and step == 0:
-                pixel_values, texts = batch['pixel_values'].cpu(), batch['text']
-                pixel_values = rearrange(pixel_values, "b f c h w -> b c f h w")
-                os.makedirs(os.path.join(args.output_dir, "sanity_check"), exist_ok=True)
-                for idx, (pixel_value, text) in enumerate(zip(pixel_values, texts)):
-                    pixel_value = pixel_value[None, ...]
-                    gif_name = '-'.join(text.replace('/', '').split()[:10]) if not text == '' else f'{global_step}-{idx}'
-                    save_videos_grid(pixel_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}.mp4", rescale=True)
-
-                clip_pixel_values, mask_pixel_values, texts = batch['clip_pixel_values'].cpu(), batch['mask_pixel_values'].cpu(), batch['text']
-                mask_pixel_values = rearrange(mask_pixel_values, "b f c h w -> b c f h w")
-                for idx, (clip_pixel_value, pixel_value, text) in enumerate(zip(clip_pixel_values, mask_pixel_values, texts)):
-                    pixel_value = pixel_value[None, ...]
-                    Image.fromarray(np.uint8(clip_pixel_value)).save(f"{args.output_dir}/sanity_check/clip_{gif_name[:10] if not text == '' else f'{global_step}-{idx}'}.png")
-                    save_videos_grid(pixel_value, f"{args.output_dir}/sanity_check/mask_{gif_name[:10] if not text == '' else f'{global_step}-{idx}'}.mp4", rescale=True)
+            if accelerator.is_main_process and args.train_mode != "normal" and epoch == first_epoch and step == 0:
+                save_sanity_check(
+                    batch, args.output_dir, global_step,
+                    extra_keys=("clip_pixel_values", "mask_pixel_values"),
+                )
 
             with torch.cuda.amp.autocast(dtype=weight_dtype), torch.cuda.device(device=accelerator.device):
                 real_latents = None
                 if args.train_mode != "normal":
-                    # Convert images to latent space
-                    pixel_values = batch["pixel_values"].to(weight_dtype)
-
-                    # Increase the batch size when the length of the latent sequence of the current sample is small
+                    # Repeat short or low-resolution samples when there is room in the token budget.
                     if args.auto_tile_batch_size and args.training_with_video_token_length and zero_stage != 3:
-                        if args.video_sample_n_frames * args.token_sample_size * args.token_sample_size // 16 >= pixel_values.size()[1] * pixel_values.size()[3] * pixel_values.size()[4]:
-                            pixel_values = torch.tile(pixel_values, (4, 1, 1, 1, 1))
-                            if args.enable_text_encoder_in_dataloader:
-                                batch['encoder_hidden_states'] = torch.tile(batch['encoder_hidden_states'], (4, 1, 1))
-                                batch['encoder_attention_mask'] = torch.tile(batch['encoder_attention_mask'], (4, 1))
-                                batch['neg_encoder_hidden_states'] = torch.tile(batch['neg_encoder_hidden_states'], (4, 1, 1))
-                                batch['neg_encoder_attention_mask'] = torch.tile(batch['neg_encoder_attention_mask'], (4, 1))
-                            else:
-                                batch['text'] = batch['text'] * 4
-                        elif args.video_sample_n_frames * args.token_sample_size * args.token_sample_size // 4 >= pixel_values.size()[1] * pixel_values.size()[3] * pixel_values.size()[4]:
-                            pixel_values = torch.tile(pixel_values, (2, 1, 1, 1, 1))
-                            if args.enable_text_encoder_in_dataloader:
-                                batch['encoder_hidden_states'] = torch.tile(batch['encoder_hidden_states'], (2, 1, 1))
-                                batch['encoder_attention_mask'] = torch.tile(batch['encoder_attention_mask'], (2, 1))
-                                batch['neg_encoder_hidden_states'] = torch.tile(batch['neg_encoder_hidden_states'], (2, 1, 1))
-                                batch['neg_encoder_attention_mask'] = torch.tile(batch['neg_encoder_attention_mask'], (2, 1))
-                            else:
-                                batch['text'] = batch['text'] * 2
-                
-                    clip_pixel_values = batch["clip_pixel_values"].to(weight_dtype)
+                        tile_batch(batch, args.video_sample_n_frames * args.token_sample_size ** 2)
+
+                    # Crop the video and its conditions to the same VAE-aligned frame count.
+                    if args.random_frame_crop or args.keep_all_node_same_token_length:
+                        crop_video_batch(
+                            batch, args.video_sample_n_frames, sample_n_frames_bucket_interval,
+                            random_frame_crop=args.random_frame_crop,
+                            token_sample_size=args.token_sample_size if args.keep_all_node_same_token_length else None,
+                            rng=rng, index_rng=index_rng,
+                        )
+
+                    pixel_values = batch["pixel_values"].to(weight_dtype)
                     mask_pixel_values = batch["mask_pixel_values"].to(weight_dtype)
                     mask = batch["mask"].to(weight_dtype)
-                    # Increase the batch size when the length of the latent sequence of the current sample is small
-                    if args.auto_tile_batch_size and args.training_with_video_token_length and zero_stage != 3:
-                        if args.video_sample_n_frames * args.token_sample_size * args.token_sample_size // 16 >= pixel_values.size()[1] * pixel_values.size()[3] * pixel_values.size()[4]:
-                            clip_pixel_values = torch.tile(clip_pixel_values, (4, 1, 1, 1))
-                            mask_pixel_values = torch.tile(mask_pixel_values, (4, 1, 1, 1, 1))
-                            mask = torch.tile(mask, (4, 1, 1, 1, 1))
-                        elif args.video_sample_n_frames * args.token_sample_size * args.token_sample_size // 4 >= pixel_values.size()[1] * pixel_values.size()[3] * pixel_values.size()[4]:
-                            clip_pixel_values = torch.tile(clip_pixel_values, (2, 1, 1, 1))
-                            mask_pixel_values = torch.tile(mask_pixel_values, (2, 1, 1, 1, 1))
-                            mask = torch.tile(mask, (2, 1, 1, 1, 1))
-
-                    if args.random_frame_crop:
-                        def _create_special_list(length):
-                            if length == 1:
-                                return [1.0]
-                            if length >= 2:
-                                last_element = 0.90
-                                remaining_sum = 1.0 - last_element
-                                other_elements_value = remaining_sum / (length - 1)
-                                special_list = [other_elements_value] * (length - 1) + [last_element]
-                                return special_list
-                        select_frames = [_tmp for _tmp in list(range(sample_n_frames_bucket_interval + 1, args.video_sample_n_frames + sample_n_frames_bucket_interval, sample_n_frames_bucket_interval))]
-                        select_frames_prob = np.array(_create_special_list(len(select_frames)))
-                        
-                        if len(select_frames) != 0:
-                            if rng is None:
-                                temp_n_frames = np.random.choice(select_frames, p = select_frames_prob)
-                            else:
-                                temp_n_frames = rng.choice(select_frames, p = select_frames_prob)
-                        else:
-                            temp_n_frames = 1
-
-                        # Magvae needs the number of frames to be 4n + 1.
-                        temp_n_frames = (temp_n_frames - 1) // sample_n_frames_bucket_interval + 1
-
-                        pixel_values = pixel_values[:, :temp_n_frames, :, :]
-                        mask_pixel_values = mask_pixel_values[:, :temp_n_frames, :, :]
-                        mask = mask[:, :temp_n_frames, :, :]
-                        
-                    # Keep all node same token length to accelerate the traning when resolution grows.
-                    if args.keep_all_node_same_token_length:
-                        if args.token_sample_size > 256:
-                            numbers_list = list(range(256, args.token_sample_size + 1, 128))
-
-                            if numbers_list[-1] != args.token_sample_size:
-                                numbers_list.append(args.token_sample_size)
-                        else:
-                            numbers_list = [256]
-                        numbers_list = [_number * _number * args.video_sample_n_frames for _number in  numbers_list]
-                
-                        actual_token_length = index_rng.choice(numbers_list)
-                        actual_video_length = (min(
-                                actual_token_length / pixel_values.size()[-1] / pixel_values.size()[-2], args.video_sample_n_frames
-                        ) - 1) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 1
-                        actual_video_length = int(max(actual_video_length, 1))
-
-                        # Magvae needs the number of frames to be 4n + 1.
-                        actual_video_length = (actual_video_length - 1) // sample_n_frames_bucket_interval + 1
-
-                        pixel_values = pixel_values[:, :actual_video_length, :, :]
-                        mask_pixel_values = mask_pixel_values[:, :actual_video_length, :, :]
-                        mask = mask[:, :actual_video_length, :, :]
 
                     if args.low_vram:
                         torch.cuda.empty_cache()
@@ -2003,7 +1517,7 @@ def main():
                             text_encoder.to("cpu")
 
                     with torch.no_grad():
-                        # This way is quicker when batch grows up
+                        # Encode videos in mini-batches to limit VAE memory usage.
                         def _batch_encode_vae(pixel_values):
                             pixel_values = rearrange(pixel_values, "b f c h w -> b c f h w")
                             bs = args.vae_mini_batch
@@ -2011,7 +1525,7 @@ def main():
                             for i in range(0, pixel_values.shape[0], bs):
                                 pixel_values_bs = pixel_values[i : i + bs]
                                 pixel_values_bs = vae.encode(pixel_values_bs)[0]
-                                pixel_values_bs = pixel_values_bs.sample()
+                                pixel_values_bs = pixel_values_bs.mode() if args.train_mode == "ti2v" else pixel_values_bs.sample()
                                 new_pixel_values.append(pixel_values_bs)
                             return torch.cat(new_pixel_values, dim = 0)
 
@@ -2050,7 +1564,10 @@ def main():
                         if args.random_hw_adapt and args.training_with_video_token_length:
                             # Get token length
                             target_token_length = args.video_sample_n_frames * args.token_sample_size * args.token_sample_size
-                            length_to_frame_num = get_length_to_frame_num(target_token_length)
+                            length_to_frame_num = get_length_to_frame_num(
+                                target_token_length, args.video_sample_size, args.image_sample_size,
+                                args.video_sample_n_frames, sample_n_frames_bucket_interval,
+                            )
 
                             if rng is None:
                                 local_length = np.random.choice(list(length_to_frame_num.keys()))
@@ -2101,42 +1618,15 @@ def main():
                         text_encoder.to(accelerator.device)
 
                 if args.enable_text_encoder_in_dataloader:
-                    prompt_embeds = batch['encoder_hidden_states'].to(device=accelerator.device)
-                    neg_prompt_embeds = batch['neg_encoder_hidden_states'].to(device=accelerator.device)
+                    prompt_embeds = [embed.to(accelerator.device) for embed in batch["encoder_hidden_states"]]
+                    neg_prompt_embeds = [embed.to(accelerator.device) for embed in batch["neg_encoder_hidden_states"]]
                 else:
-                    with torch.no_grad():
-                        prompt_ids = tokenizer(
-                            batch['text'], 
-                            padding="max_length", 
-                            max_length=args.tokenizer_max_length, 
-                            truncation=True, 
-                            add_special_tokens=True, 
-                            return_tensors="pt"
-                        )
-                        text_input_ids = prompt_ids.input_ids
-                        prompt_attention_mask = prompt_ids.attention_mask
-
-                        seq_lens = prompt_attention_mask.gt(0).sum(dim=1).long()
-                        prompt_embeds = text_encoder(text_input_ids.to(accelerator.device), attention_mask=prompt_attention_mask.to(accelerator.device))[0]
-                        prompt_embeds = [u[:v] for u, v in zip(prompt_embeds, seq_lens)]
-
-                        neg_txt = [
-                            "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走" for text in batch['text']
-                        ]
-                        neg_prompt_ids = tokenizer(
-                            neg_txt, 
-                            padding="max_length", 
-                            max_length=args.tokenizer_max_length, 
-                            truncation=True, 
-                            add_special_tokens=True, 
-                            return_tensors="pt"
-                        )
-                        neg_text_input_ids = neg_prompt_ids.input_ids
-                        neg_prompt_attention_mask = neg_prompt_ids.attention_mask
-
-                        neg_seq_lens = neg_prompt_attention_mask.gt(0).sum(dim=1).long()
-                        neg_prompt_embeds = text_encoder(neg_text_input_ids.to(accelerator.device), attention_mask=neg_prompt_attention_mask.to(accelerator.device))[0]
-                        neg_prompt_embeds = [u[:v] for u, v in zip(neg_prompt_embeds, neg_seq_lens)]
+                    prompt_embeds, _ = encode_prompt(
+                        batch["text"], tokenizer, text_encoder, args.tokenizer_max_length, accelerator.device,
+                    )
+                    neg_prompt_embeds, _ = encode_prompt(
+                        [DEFAULT_NEGATIVE_PROMPT] * len(batch["text"]), tokenizer, text_encoder, args.tokenizer_max_length, accelerator.device,
+                    )
 
                 if args.low_vram:
                     generator_transformer3d = generator_transformer3d.to(accelerator.device)
@@ -2146,11 +1636,12 @@ def main():
                         text_encoder.to('cpu')
                         torch.cuda.empty_cache()
 
+            generated_mask = None
             if args.train_mode == "ti2v":
-                if rng is None:
-                    i2v_in_ti2v = np.random.choice([0, 1], p = [0.50, 0.50])
-                else:
-                    i2v_in_ti2v = rng.choice([0, 1], p = [0.50, 0.50])
+                random_state = rng if rng is not None else np.random
+                if random_state.choice([0, 1], p=[0.5, 0.5]):
+                    # Zero marks an observed token, excluded from both training objectives.
+                    generated_mask = mask.bool()
 
             # Enter the generator's accumulation context only on batches that actually
             # backprop through the generator. Entering it on every batch would advance
@@ -2219,7 +1710,10 @@ def main():
                         raise ValueError(f"Expected 4D or 5D input, got {ndim}D tensor.")
 
                     x0_pred = xt - sigma_t * flow_pred
-                    return x0_pred.to(original_dtype)
+                    x0_pred = x0_pred.to(original_dtype)
+                    if generated_mask is not None:
+                        x0_pred = torch.where(generated_mask, x0_pred, inpaint_latents.to(x0_pred.dtype))
+                    return x0_pred
 
                 # --- Main Training Logic ---
                 bsz, channel, num_frames, height, width = target_shape
@@ -2258,11 +1752,8 @@ def main():
                     # Preserve the original DMD multistep self-rollout unchanged.
                     if getattr(args, 'randomize_step_indices', False):
                         random_indices = randomize_denoising_step_indices(
-                            args.denoising_step_indices_list,
-                            args.train_sampling_steps,
-                            torch_rng,
-                            accelerator,
-                            jitter_ratio=getattr(args, 'index_jitter_ratio', 0.30),
+                            args.denoising_step_indices_list, args.train_sampling_steps,
+                            device=accelerator.device,
                         )
                     else:
                         random_indices = torch.tensor(args.denoising_step_indices_list)
@@ -2285,7 +1776,7 @@ def main():
                                 generator_noise.shape[:1],
                                 current_timestep,
                                 device=generator_noise.device,
-                                dtype=torch.int64
+                                dtype=current_timestep.dtype if args.train_mode == "ti2v" else torch.int64
                             )
 
                             with torch.cuda.amp.autocast(dtype=weight_dtype), torch.cuda.device(device=accelerator.device):
@@ -2294,7 +1785,7 @@ def main():
                                 with context_manager:
                                     if args.train_mode == "ti2v":
                                         mask_bs = mask.size()[0]
-                                        if i2v_in_ti2v:
+                                        if generated_mask is not None:
                                             _generator_noise = (1 - mask) * inpaint_latents + mask * generator_noise
 
                                             temp_ts = (mask[:, 0, :, ::2, ::2] * timestep[:, None, None, None]).flatten(1)
@@ -2355,8 +1846,8 @@ def main():
                     with torch.cuda.amp.autocast(dtype=weight_dtype), torch.cuda.device(device=accelerator.device), torch.no_grad():
                         if args.train_mode == "ti2v":
                             mask_bs = mask.size()[0]
-                            if i2v_in_ti2v:
-                                _generator_denoised_input = (1 - mask) * generator_pred + mask * generator_denoised_input
+                            if generated_mask is not None:
+                                _generator_denoised_input = (1 - mask) * inpaint_latents + mask * generator_denoised_input
                                 
                                 temp_ts = (mask[:, 0, :, ::2, ::2] * generator_timestep[:, None, None, None]).flatten(1)
                                 _generator_timestep = torch.cat([temp_ts, temp_ts.new_ones(mask_bs, seq_len - temp_ts.size(1)) * generator_timestep[:, None,]], dim = 1)
@@ -2400,7 +1891,7 @@ def main():
                         else:
                             fake_score_main = fake_score_main_cond
 
-                        # Compute real score
+                        # The teacher consumes per-token times. Flow-to-x0 uses one sigma per video.
                         if args.train_mode == "ti2v":
                             _real_score_input = _generator_denoised_input
                             _real_score_timestep = _generator_timestep
@@ -2418,7 +1909,7 @@ def main():
                             scheduler=noise_scheduler,
                             flow_pred=real_score_main_cond,
                             xt=_real_score_input,
-                            timestep=_real_score_timestep,
+                            timestep=generator_timestep,
                         )
 
                         real_score_main_uncond = real_score_transformer3d(
@@ -2432,7 +1923,7 @@ def main():
                             scheduler=noise_scheduler,
                             flow_pred=real_score_main_uncond,
                             xt=_real_score_input,
-                            timestep=_real_score_timestep,
+                            timestep=generator_timestep,
                         )
 
                         real_score_main = real_score_main_uncond + (
@@ -2440,27 +1931,10 @@ def main():
                         ) * args.real_guidance_scale
 
                     # DMD loss
-                    fake_to_real_grad = fake_score_main - real_score_main
-                    if dfd_active:
-                        normalizer = 1.0 / ((generator_pred.float() - real_score_main.float()).abs().mean(dim=[1, 2, 3, 4], keepdim=True) + 1e-6)
-                        fake_to_real_grad = fake_to_real_grad * normalizer.to(fake_to_real_grad.dtype)
-
-                        dmd_loss = 0.5 * F.mse_loss(
-                            generator_pred,
-                            (generator_pred - fake_to_real_grad).detach(),
-                            reduction="mean"
-                        )
-                    else:
-                        generator_to_real_norm = generator_pred - real_score_main
-                        normalizer = torch.abs(generator_to_real_norm).mean(dim=[1, 2, 3, 4], keepdim=True)
-                        fake_to_real_grad = fake_to_real_grad / normalizer
-                        fake_to_real_grad = torch.nan_to_num(fake_to_real_grad)
-
-                        dmd_loss = 0.5 * F.mse_loss(
-                            generator_pred.double(),
-                            (generator_pred.double() - fake_to_real_grad.double()).detach(),
-                            reduction="mean"
-                        )
+                    dmd_loss = compute_dmd_loss(
+                        generator_pred, fake_score_main, real_score_main,
+                        generated_mask=generated_mask, dfd=dfd_active,
+                    )
                     avg_dmd_loss = accelerator.gather(dmd_loss.repeat(args.train_batch_size)).mean()
                     train_dmd_loss += avg_dmd_loss.item()
                     train_gen_log_count += 1
@@ -2472,7 +1946,7 @@ def main():
 
                     accelerator.backward(dmd_loss)
                     if accelerator.sync_gradients:
-                        accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
+                        accelerator.clip_grad_norm_(generator_transformer3d.parameters(), args.max_grad_norm)
                     optimizer.step()
                     lr_scheduler.step()
                     optimizer.zero_grad()
@@ -2499,13 +1973,13 @@ def main():
                                 fake_score_critic_noise.shape[:1],
                                 current_timestep,
                                 device=fake_score_critic_noise.device,
-                                dtype=torch.int64
+                                dtype=current_timestep.dtype if args.train_mode == "ti2v" else torch.int64
                             )
 
                             with torch.cuda.amp.autocast(dtype=weight_dtype), torch.cuda.device(device=accelerator.device):
                                 if args.train_mode == "ti2v":
                                     mask_bs = mask.size()[0]
-                                    if i2v_in_ti2v:
+                                    if generated_mask is not None:
                                         _fake_score_critic_noise = (1 - mask) * inpaint_latents + mask * fake_score_critic_noise
 
                                         temp_ts = (mask[:, 0, :, ::2, ::2] * timestep[:, None, None, None]).flatten(1)
@@ -2556,8 +2030,8 @@ def main():
                 )
                 if args.train_mode == "ti2v":
                     mask_bs = mask.size()[0]
-                    if i2v_in_ti2v:
-                        fake_score_denoised_input = (1 - mask) * fake_score_denoised_pred + mask * fake_score_denoised_input
+                    if generated_mask is not None:
+                        fake_score_denoised_input = (1 - mask) * inpaint_latents + mask * fake_score_denoised_input
                         
                         temp_ts = (mask[:, 0, :, ::2, ::2] * critic_timestep[:, None, None, None]).flatten(1)
                         _critic_timestep = torch.cat([temp_ts, temp_ts.new_ones(mask_bs, seq_len - temp_ts.size(1)) * critic_timestep[:, None,]], dim = 1)
@@ -2575,18 +2049,6 @@ def main():
                         y=inpaint_latents if args.train_mode != "normal" and args.train_mode != "ti2v" else None,
                     )
 
-                def custom_mse_loss(noise_pred, target, weighting=None, threshold=50):
-                    noise_pred = noise_pred.float()
-                    target = target.float()
-                    diff = noise_pred - target
-                    mse_loss = F.mse_loss(noise_pred, target, reduction='none')
-                    mask = (diff.abs() <= threshold).float()
-                    masked_loss = mse_loss * mask
-                    if weighting is not None:
-                        masked_loss = masked_loss * weighting
-                    final_loss = masked_loss.mean()
-                    return final_loss
-
                 if dfd_active:
                     # DFD critic regresses the fake score's x0 prediction onto the student anchor prediction.
                     fake_score_denoised_output_x0 = convert_flow_pred_to_x0(
@@ -2595,13 +2057,12 @@ def main():
                         xt=fake_score_denoised_input,
                         timestep=critic_timestep,
                     )
-                    denoising_loss = F.mse_loss(
-                        fake_score_denoised_output_x0.float(),
-                        fake_score_denoised_pred.detach().float(),
-                        reduction="mean",
-                    )
+                    denoising_loss = compute_mse_loss(fake_score_denoised_output_x0, fake_score_denoised_pred.detach())
                 else:
-                    denoising_loss = custom_mse_loss(fake_score_denoised_output, critic_noise - fake_score_denoised_pred)
+                    denoising_loss = compute_flow_matching_loss(
+                        fake_score_denoised_output, critic_noise - fake_score_denoised_pred,
+                        generated_mask=generated_mask,
+                    )
                 avg_denoising_loss = accelerator_fake_score_transformer3d.gather(denoising_loss.repeat(args.train_batch_size)).mean()
                 train_denoising_loss += avg_denoising_loss.item() / args.gradient_accumulation_steps
             
@@ -2611,7 +2072,7 @@ def main():
 
                 accelerator_fake_score_transformer3d.backward(denoising_loss)
                 if accelerator_fake_score_transformer3d.sync_gradients:
-                    accelerator_fake_score_transformer3d.clip_grad_norm_(fake_trainable_params, args.max_grad_norm)
+                    accelerator_fake_score_transformer3d.clip_grad_norm_(fake_score_transformer3d.parameters(), args.max_grad_norm)
                 critic_optimizer.step()
                 fake_score_lr_scheduler.step()
                 critic_optimizer.zero_grad()
@@ -2637,75 +2098,22 @@ def main():
 
                 if global_step % args.checkpointing_steps == 0:
                     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or (args.save_state and accelerator.num_processes > 1):
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                        accelerator.videox_checkpoint_grouped = True
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                )
-                                logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                for removing_checkpoint in removing_checkpoints:
-                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                    accelerator.defer_checkpoint_removal(removing_checkpoint)
+                        defer_checkpoint_cleanup(accelerator, args)
 
                         gc.collect()
                         torch.cuda.empty_cache()
                         torch.cuda.ipc_collect()
-                        if not args.save_state:
-                            if args.use_peft_lora:
-                                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
-                                network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(generator_transformer3d))
-                                save_model(safetensor_save_path, network_state_dict)
-                                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                                safetensor_kohya_format_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-compatible_with_comfyui.safetensors")
-                                network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                                save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-fake_score.safetensors")
-                                network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(fake_score_transformer3d))
-                                save_model(safetensor_save_path, network_state_dict)
-                                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                                safetensor_kohya_format_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-fake_score-compatible_with_comfyui.safetensors")
-                                network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                                save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                                logger.info(f"Saved safetensor to {safetensor_save_path}")
-                            else:
-                                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
-                                save_model(safetensor_save_path, accelerator.unwrap_model(network))
-                                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-fake_score.safetensors")
-                                save_model(safetensor_save_path, accelerator.unwrap_model(fake_score_network))
-                                logger.info(f"Saved safetensor to {safetensor_save_path}")
-                        else:
-                            save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-                            # Keep the checkpoint out of the progress bar rate: a minute-long save would
-                            # otherwise land in the next step's interval and be shown as a slow step. The
-                            # save also stages the whole state in host RAM (safetensors materializes every
-                            # tensor as bytes) and leaves the freed blocks in the allocator caches, so the
-                            # cache flushes run inside the same window.
-                            with progress_bar.paused():
-                                fake_score_save_path = os.path.join(save_path, "fake_score")
-                                accelerator.save_state(save_path)
-                                accelerator_fake_score_transformer3d.save_state(fake_score_save_path)
-                                gc.collect()
-                                torch.cuda.empty_cache()
-                                torch.cuda.ipc_collect()
-                            logger.info(f"Saved state to {save_path}")
-                        accelerator.finish_checkpoint_removals(save_path if args.save_state else None)
+                        with progress_bar.paused():
+                            save_path = save_checkpoint(
+                                accelerator, args, global_step, weight_dtype=weight_dtype,
+                                lora_model=generator_transformer3d if args.use_peft_lora else network,
+                                fake_score=accelerator_fake_score_transformer3d,
+                                fake_lora_model=fake_score_transformer3d if args.use_peft_lora else fake_score_network,
+                            )
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            torch.cuda.ipc_collect()
+                        logger.info(f"Saved checkpoint to {save_path}")
 
                 if args.validation_prompts is not None and global_step % args.validation_steps == 0:
                     with progress_bar.paused():
@@ -2764,43 +2172,13 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-        if not args.save_state:
-            if args.use_peft_lora:
-                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
-                network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(generator_transformer3d))
-                save_model(safetensor_save_path, network_state_dict)
-                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                safetensor_kohya_format_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-compatible_with_comfyui.safetensors")
-                network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-fake_score.safetensors")
-                network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(fake_score_transformer3d))
-                save_model(safetensor_save_path, network_state_dict)
-                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                safetensor_kohya_format_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-fake_score-compatible_with_comfyui.safetensors")
-                network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                logger.info(f"Saved safetensor to {safetensor_save_path}")
-            else:
-                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
-                save_model(safetensor_save_path, accelerator.unwrap_model(network))
-                logger.info(f"Saved safetensor to {safetensor_save_path}")
-
-                safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}-fake_score.safetensors")
-                save_model(safetensor_save_path, accelerator.unwrap_model(fake_score_network))
-                logger.info(f"Saved safetensor to {safetensor_save_path}")
-        else:
-            save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-            fake_score_save_path = os.path.join(save_path, "fake_score")
-            accelerator.videox_checkpoint_grouped = True
-            accelerator.save_state(save_path)
-            accelerator_fake_score_transformer3d.save_state(fake_score_save_path)
-            accelerator.finish_checkpoint_removals(save_path)
-            logger.info(f"Saved state to {save_path}")
+        save_path = save_checkpoint(
+            accelerator, args, global_step, weight_dtype=weight_dtype,
+            lora_model=generator_transformer3d if args.use_peft_lora else network,
+            fake_score=accelerator_fake_score_transformer3d,
+            fake_lora_model=fake_score_transformer3d if args.use_peft_lora else fake_score_network,
+        )
+        logger.info(f"Saved checkpoint to {save_path}")
 
     accelerator.end_training()
 

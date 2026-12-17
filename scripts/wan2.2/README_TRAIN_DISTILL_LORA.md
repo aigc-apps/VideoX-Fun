@@ -344,7 +344,7 @@ In addition to distillation training, LoRA training adds the following specific 
 | `--uniform_sampling` | Uniform timestep sampling | - |
 | `--low_vram` | Low VRAM mode | - |
 | `--boundary_type` | Wan2.2 dual-Transformer boundary type: `low` (train low-noise model), `high` (train high-noise model), `full` (train single model like TI2V-5B) | `low` |
-| `--train_mode` | Training mode: `normal` (standard T2V) or `i2v` (image-to-video) | `normal` |
+| `--train_mode` | Training mode (`normal` / `i2v` / `ti2v` for 5B) | `normal` |
 | `--resume_from_checkpoint` | Resume training path, use `"latest"` to automatically select the latest checkpoint | None |
 | `--validation_steps` | Run validation every N steps | 2000 |
 | `--validation_epochs` | Run validation every N epochs | 5 |
@@ -942,6 +942,8 @@ python examples/wan2.2/predict_ti2v.py
 
 Edit `examples/wan2.2/predict_ti2v.py` according to your needs. For initial inference, focus on the following parameters. If you're interested in other parameters, please refer to the inference parameters explanation above.
 
+For 5B, use `--train_mode="ti2v"`, `--boundary_type="full"` and `config/wan2.2/wan_civitai_5b.yaml`. The image-conditioned branch keeps the first frame fixed and computes both losses on generated positions only. Validation uses stochastic sampling on the training grid. Enable `stochastic_sampling` for four-step DMD weights and keep the default `False` for regular weights.
+
 ```python
 # Select based on GPU VRAM
 GPU_memory_mode = "sequential_cpu_offload"
@@ -956,6 +958,9 @@ lora_path = None
 # LoRA weight path for high-noise model (not used for TI2V)
 lora_high_path = None  
 # Distillation models typically use 4 steps
+sampler_name = "Flow"
+stochastic_sampling = True
+shift = 5
 num_inference_steps = 4
 # Distillation models guidance_scale is usually 1.0
 guidance_scale = 1.0

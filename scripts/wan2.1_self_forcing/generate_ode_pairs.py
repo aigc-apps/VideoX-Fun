@@ -22,14 +22,7 @@ for project_root in project_roots:
 
 from videox_fun.models import (AutoencoderKLWan, WanT5EncoderModel,
                                WanTransformer3DModel)
-from videox_fun.utils.utils import save_videos_grid
-
-
-def filter_kwargs(cls, kwargs):
-    import inspect
-    sig = inspect.signature(cls.__init__)
-    valid_params = set(sig.parameters.keys()) - {'self', 'cls'}
-    return {k: v for k, v in kwargs.items() if k in valid_params}
+from videox_fun.utils import filter_kwargs, save_videos_grid
 
 
 def load_prompts(caption_path):

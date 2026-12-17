@@ -346,7 +346,7 @@ sh scripts/{model_name}/train.sh
 
 > 补充说明：
 > - 音频驱动与参考类模型（FantasyTalking、InfiniteTalk、Phantom、TaoMate-H3）本身只是增量权重，必须同时下载表中对应的基础视频权重与音频编码器。
-> - TurboDiffusion方案已公开发布TurboWan系列蒸馏权重（见上表）；Flex-Forcing、PDD等其余蒸馏方案没有公开发布的权重，按`scripts/{model_name}/README_TRAIN*.md`训练后即可得到，可直接填入预测文件中的`transformer_path`。
+> - TurboWan 权重见上表。Flex-Forcing 请参考对应模型的训练指南。[MiniMax-H3 视频 PDD](scripts/minimax_h3/README_TRAIN_PDD_LORA_zh-CN.md) 推理时，将 `pdd_lora_path` 指向训练得到的 checkpoint 目录。普通 LoRA 使用 `lora_path`，完整 Transformer 权重使用 `transformer_path`。[MiniMax-H3-Image](scripts/minimax_h3_image/README_TRAIN_LORA_zh-CN.md) 已提供六个预融合 PDD 输出头，推理时设置 `output_head_type = "pdd"` 即可使用。
 > - 权重名与`models/Diffusion_Transformer/`下的文件夹名一一对应；同一系列内各权重互不通用，需按预测任务选择，若某个权重未在此列出，说明它由本项目训练产出或需从上游官方仓库获取。
 
 # 四、视频作品

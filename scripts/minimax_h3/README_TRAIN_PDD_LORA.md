@@ -2,9 +2,9 @@
 
 This document provides a complete workflow for Parallel Decoding Distillation (PDD, [arXiv 2607.26004](https://arxiv.org/abs/2607.26004)) LoRA training of MiniMax-H3, including environment configuration, conditioning-cache preparation, distributed training, and inference testing.
 
-> **Note**: MiniMax-H3 is an audio-visual generative video model that can simultaneously generate video and corresponding audio. PDD training is **data-free**: it never reads target videos. Each rank carries one trajectory, rolls it forward with the student's own predictions, and is supervised by a frozen teacher on the same backbone. Only cached Qwen3-VL conditioning is needed, which keeps the ~62 GB text encoder out of the training run.
+> MiniMax-H3 generates video and audio together. **Data-free** PDD uses a frozen teacher to supervise the student’s own trajectory on each rank. It needs prompts and, for `ref2va`, reference media. Only the cached route (`--enable_preprocess_training`) skips loading Qwen3-VL during training.
 
-PDD turns the pre-trained flow model into a *parallel decoder*. The sampling interval is discretized into `N` intervals grouped into blocks of size `L`; one network evaluation predicts the mean velocity of every interval of the next block, so generation advances `L` intervals per evaluation (`NFE = N / L`). The default recipe is `N = 32`, `L = 4` (8 NFE). The student is the teacher's own transformer with the two final heads (`proj_out` / `audio_proj_out`) repeated `N` times; switching LoRA off is still the teacher, so there is no second copy of the 33 B backbone.
+PDD divides the sampling schedule into `N` intervals and advances `L` intervals per evaluation. The default `N = 32` and `L = 4` give 8 evaluations. The student shares the frozen Transformer with the teacher and learns a backbone LoRA plus `N` projections for each of `proj_out` and `audio_proj_out`. For the teacher forward, the trainer disables LoRA and restores both original projections. The student then resumes with its previous settings.
 
 ---
 
@@ -78,9 +78,9 @@ PDD is **data-free**: the student trajectory is sampled from noise, so no target
 | `ref2va` | prompt + reference media | Pre-encode with `generate_ref2va_request_cache.py`, read the `outputs.json` | Read a request annotation (`load_requests`), encode the prompt + reference latents on the fly |
 
 - **Cache route** (recommended for long / repeated runs): the Qwen3-VL embeddings — and, for `ref2va`, the VAE-encoded reference latents — are pre-encoded to safetensors **once**, so the ~62 GB conditioner never loads during training.
-- **Direct-load route** (recommended to start, or for a small request set): there is no separate preprocessing step; the run loads the ~62 GB conditioner (and, for `ref2va`, the two VAEs) and encodes each entry on the fly. Keep `--low_vram` on so they move onto the GPU only while encoding.
+- **Online encoding** loads Qwen3-VL during training and encodes the prompt at each trajectory reset. For `ref2va`, the video and audio VAEs also encode the references. See §3.3 for `--low_vram` and sharding.
 
-> 💡 Either route feeds **both** the train trajectories and the validation renders — data-free PDD has no train/val split, so `--train_data_meta` and `--val_data_meta` usually point at the same annotation (e.g. the official `datasets/X-Fun-Videos-Audios-Demo`, the standard test data — never an ad-hoc prompt set).
+> The examples use the same conditions for training and validation to check the workflow. To evaluate generalization, give `--val_data_meta` separate prompts or requests in the same format.
 
 ### 2.1 Data-free Conditioning
 
@@ -118,7 +118,7 @@ bash scripts/minimax_h3/generate_prompt_cache.sh
 bash scripts/minimax_h3/generate_ref2va_request_cache.sh
 ```
 
-Each launcher runs `accelerate launch ... generate_*_cache.py` once: every rank walks an interleaved slice of the annotation, `.safetensors` that already exist are skipped (resume), and rank0 finally writes `outputs.json`. Edit the `MODEL_NAME` / `DATASET_META` / `CACHE_ROOT` variables at the top of each `.sh` first.
+Set `MODEL_NAME` and `CACHE_ROOT` in the launcher. Use `DATASET_META` for `fl2va` and `REQUEST_META` for `ref2va`. Each rank processes a slice of the annotations and skips existing `.safetensors` files. Rank 0 writes `outputs.json`.
 
 > 💡 `--pretrained_model_name_or_path` may be either the converted diffusers layout or an original MiniMax-H3 partition (e.g. `MiniMax-H3/FL2VA`). The tokenizer is read from `tokenizer/`, the processor from `processor/`, and the conditioner from `text_encoder/`.
 
@@ -168,7 +168,7 @@ hf download MiniMax-AI/MiniMax-H3 --local-dir models/Diffusion_Transformer/MiniM
 
 If you have generated a conditioning cache as per **2.3** and downloaded the weights as per **3.1**, you can copy and run the command below. `scripts/minimax_h3/train_pdd_lora.sh` is the same launch.
 
-FSDP is recommended: even though PDD does not load Qwen3-VL, the frozen transformer is still about 62 GB in bfloat16 and must be sharded — which FSDP (`FULL_SHARD`) does but DeepSpeed-Zero-2 does not.
+The cached run skips Qwen3-VL, but the frozen BF16 Transformer still takes about 62 GB. We recommend FSDP `FULL_SHARD` to split its weights across GPUs. DeepSpeed ZeRO-2 keeps a full copy on each GPU.
 
 `--mixed_precision=no` is required. The released checkpoint already pins `proj_out` / `audio_proj_out` in float32 (`_keep_in_fp32_modules`); the parallel heads built from them stay float32 master weights over a bfloat16 backbone, and the run does not use autocast.
 
@@ -215,15 +215,14 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --train_mode="fl2va" \
   --pdd_num_steps=32 \
   --pdd_block_size=4 \
-  --validation_steps=200 \
-  --resume_from_checkpoint=latest
+  --validation_steps=200
 ```
 
 #### 3.2.1 Ref2VA Training
 
 `--train_mode=ref2va` conditions on reference media (images / videos / audio) in addition to the prompt, and loads `transformer_ref` by default. It runs on either conditioning route; both commands below are the FSDP Quick Start with only the mode / data flags changed.
 
-**Route A — direct load (no request cache).** Point `--train_data_meta` straight at a request annotation: either the explicit `{"prompt", "references"}` schema or the official `X-Fun-Videos-Audios-Demo` annotation, whose own video + audio become the references (see **2.4**). The run loads the Qwen3-VL conditioner and the two VAEs and encodes every request on the fly, so keep `--low_vram` — they are onloaded only while encoding.
+**Route A — online encoding.** Set `--train_data_meta` to a list of requests with `prompt` and `references` or the `X-Fun-Videos-Audios-Demo` annotations (§2.4). For the demo, each entry’s video and audio serve as references. The FSDP example below shards Qwen3-VL. With `--low_vram` the VAEs move to the GPU for reference encoding and validation.
 
 ```bash
 export MODEL_NAME="models/Diffusion_Transformer/MiniMax-H3"
@@ -259,8 +258,7 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
   --pdd_num_steps=32 \
   --pdd_block_size=4 \
-  --validation_steps=200 \
-  --resume_from_checkpoint=latest
+  --validation_steps=200
 ```
 
 > ⚠️ Route A keeps the ~62 GB Qwen3-VL conditioner resident in the run (sharded by FSDP alongside the transformer) and VAE-encodes each request's references on every trajectory reset. For long or repeated runs, pre-encode once with Route B so training never loads the conditioner.
@@ -286,7 +284,27 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --enable_preprocess_training \
   --train_data_meta=$REQUEST_CACHE_META \
   --val_data_meta=$REQUEST_CACHE_META \
-  ... # the remaining arguments identical to Route A
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_ref2va_cache_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 ### 3.3 PDD Training Parameters
@@ -295,14 +313,14 @@ accelerate launch --mixed_precision="no" --use_fsdp \
 
 | Parameter | Description | Example Value |
 |-----------|-------------|----------------|
-| `--pdd_num_steps` | Grid size `N` | 32 |
+| `--pdd_num_steps` | Number of intervals `N`. Both `--pdd_block_size` and `--validation_nfe` must divide `N` | 32 |
 | `--pdd_block_size` | `L_min`: intervals the carried state advances by (`NFE = N / L`) | 4 |
 | `--pdd_max_block_size` | `L_max`: widest block a loss target is drawn from. Defaults to `--pdd_block_size` | 4 |
 | `--pdd_solver` | Runge-Kutta method for the teacher's mean velocity: `euler` or `midpoint` | `midpoint` |
 | `--pdd_num_targets` | How many intra-block indices `k` one student evaluation is supervised at | 2 |
 | `--rank` | Dimension of LoRA update matrices | 64 |
 | `--network_alpha` | Scale of LoRA update matrices | 64 |
-| `--target_name` | Modules to apply LoRA (comma-separated) | `to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear` |
+| `--target_name` | Comma-separated suffixes of Linear layer names. The video and audio output heads are trained separately | `to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear` |
 | `--learning_rate` | Learning rate of the parallel heads | 1e-5 |
 | `--lora_learning_rate` | Learning rate of the low-rank updates | 1e-4 |
 | `--use_ema` | Keep an EMA of the trainable set; validation and `pdd_ema.safetensors` use it | off |
@@ -315,18 +333,18 @@ accelerate launch --mixed_precision="no" --use_fsdp \
 | `--pretrained_model_name_or_path` | Path to pretrained model | `models/Diffusion_Transformer/MiniMax-H3` |
 | `--enable_preprocess_training` | Train on the pre-processed safetensors cache instead of encoding the conditioning on the fly; both `fl2va` and `ref2va` support either route | on |
 | `--train_data_dir` | Optional root prepended to each `file_path` of `--train_data_meta`; empty when it stores repo-relative/absolute paths | `""` |
-| `--train_data_meta` | With the flag: the cache `outputs.json`. Without it: the on-the-fly annotation (`fl2va`: `{"text": ...}`; `ref2va`: the request list) | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
-| `--val_data_meta` | Mirrors `--train_data_meta`: with the flag the cache `outputs.json`, without it the on-the-fly annotation (`fl2va`: `{"text": ...}`; `ref2va`: the request list). Skipped when empty | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
+| `--train_data_meta` | Required. With `--enable_preprocess_training`, supply the cache index `outputs.json`. Otherwise supply prompt annotations for `fl2va` or requests for `ref2va` | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
+| `--val_data_meta` | Optional. Use the same input format as `--train_data_meta`. Omit to skip validation | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
 | `--train_mode` | `fl2va` (t2va layout) or `ref2va` (`transformer_ref` + reference media); both run on the cache or the direct-load route | `fl2va` |
 | `--transformer_subfolder` | Transformer subfolder. Default: `transformer_ref` for `ref2va`, else `transformer` | None |
 | `--train_batch_size` | Must be 1: each rank carries one trajectory | 1 |
-| `--num_train_epochs` | Training epochs when `--max_train_steps` is omitted. One epoch is one pass through the conditioning set | 100 |
+| `--num_train_epochs` | Used to calculate the update budget when `--max_train_steps` is omitted. Each rank draws new conditioning when its trajectory resets | 100 |
 | `--max_train_steps` | Total optimization steps. If set, overrides `--num_train_epochs` | 3000 |
 | `--video_sample_n_frames` | Number of frames, must follow the `17*n+5` form of the video VAE (duration stays between 0 and 16 seconds) | 124 |
 | `--video_sample_size` | Square canvas size (height = width); must be a multiple of 32 | 1280 |
 | `--fix_sample_size` | Fixed `[height, width]` overriding `--video_sample_size` for a non-square canvas; both must be multiples of 32 | 768 1344 |
 | `--gradient_accumulation_steps` | Gradient accumulation steps | 1 |
-| `--checkpointing_steps` | Save checkpoint every N steps | 200 |
+| `--checkpointing_steps` | Save every N updates. Set to 0 to save only at the end of training | 200 |
 | `--seed` | Random seed | 43 |
 | `--output_dir` | Output directory | `output_dir_minimax_h3_pdd_lora` |
 | `--gradient_checkpointing` | Enable activation checkpointing | - |
@@ -334,15 +352,16 @@ accelerate launch --mixed_precision="no" --use_fsdp \
 | `--mixed_precision` | Use `no`. The parallel heads stay float32 over a bfloat16 backbone | `no` |
 | `--adam_weight_decay` | AdamW weight decay | 0.0 |
 | `--max_grad_norm` | Gradient clipping threshold | 1.0 |
-| `--low_vram` | Keep the VAEs on CPU; they move to GPU only inside validation decode | - |
-| `--resume_from_checkpoint` | Resume from a checkpoint path, or `"latest"` to auto-select | `latest` |
-| `--validation_steps` | Run validation every N steps | 200 |
+| `--low_vram` | Keep VAEs on CPU between reference encoding and validation. Move an unsharded text encoder to GPU only for encoding. A sharded encoder stays on its devices | Enabled |
+| `--save_state` | Use Accelerate checkpoints for single-process training or DDP. FSDP and DeepSpeed always use this format | Off by default |
+| `--resume_from_checkpoint` | Resume from a `checkpoint-N` directory or use `latest` to select the latest checkpoint in `--output_dir` | Unset |
+| `--validation_steps` | Validate every N updates. Set to 0 to skip validation | 200 |
 | `--validation_nfe` | Student NFE during validation; must divide `--pdd_num_steps` | 8 |
 | `--video_loss_weight` / `--audio_loss_weight` | Weights of the joint video + audio MSE | 0.5 / 0.5 |
 
 ### 3.4 Training Validation
 
-Validation does **not** take `--validation_prompts`. It generates every entry of `--val_data_meta`, sharded across ranks, at `--validation_nfe`: the cache `outputs.json` under `--enable_preprocess_training`, or the on-the-fly annotation without it — mirroring the training route for both `fl2va` (prompts) and `ref2va` (requests). Validation is skipped when `--val_data_meta` is empty.
+Validation reads `--val_data_meta` using the training input format and skips evaluation when the path is empty or `--validation_steps` is 0. It uses the EMA student if `--use_ema` is enabled, otherwise the live student. Validation and inference use the same video and audio sampling plans, reset for each request.
 
 | Parameter | Description | Recommended Value |
 |-----------|-------------|-------------------|
@@ -353,16 +372,21 @@ Videos are saved under `output_dir/sample/` as `sample-{step}-prompt{index}-{tra
 
 ### 3.5 Checkpoint Layout
 
-Each `checkpoint-{step}/` holds:
+Each `checkpoint-{step}/` contains the student weights and configuration. Additional files depend on the training backend and EMA settings.
 
 | File | Role |
 |------|------|
-| `pdd.safetensors` | Live (non-EMA) gathered trainable tensors (parallel heads + LoRA). Used to resume DDP |
-| `pdd_ema.safetensors` | EMA export when `--use_ema` is on; this is the inference file |
-| `pdd_config.json` | Rank / alpha / targets / grid, read by `examples/minimax_h3/predict_t2v.py` |
-| `optimizer.pt` / `scheduler.pt` / `scaler.pt` / `ema.pt` | DDP trainer state (`optimizer.bin` / `scheduler.bin` from Accelerate `--save_state` are also accepted on resume) |
+| `pdd.safetensors` | Current student weights, including the backbone LoRA and both parallel heads. Inference uses this file when no EMA export is present |
+| `pdd_ema.safetensors` | Inference export created with `--use_ema`. The example launchers leave EMA off |
+| `pdd_config.json` | LoRA rank, alpha, target layers and PDD grid. Keep it next to the weights |
+| `optimizer.pt`, `scheduler.pt` | Compact single-process or DDP state. `scaler.pt` and `ema.pt` are saved when the corresponding features are active |
+| Accelerate state | FSDP, DeepSpeed or `--save_state`. Keep the entire directory, including optimizer and scheduler state, shards where applicable and `training_ema_{rank}.pt` when EMA is enabled |
 
-FSDP stage 3 / ZeRO-3 also write `accelerator.save_state` into the same folder (auto `--save_state`) and still export a gathered `pdd.safetensors` (live) plus `pdd_ema.safetensors` when EMA is on. Checkpoints written before the rename stored live weights in `pdd_live.safetensors`; DDP resume still loads that file when it is present.
+To continue training, keep the original model, LoRA targets, rank, PDD grid and parallel setup. Append `--resume_from_checkpoint=checkpoint-200` or `--resume_from_checkpoint=latest` to the training command with the same `--output_dir`. Set `--max_train_steps` to the desired total. The trainer rebuilds the sampling trajectory on resume.
+
+Older compact checkpoints store live weights in `pdd_live.safetensors` and may store EMA weights in `pdd.safetensors`. Resume prefers the live file. If EMA is enabled without saved EMA state, the trainer initializes it from the restored student.
+
+A standalone export supports inference. To initialize a new run from those weights, set `--transformer_path` in `train_pdd_lora.py` and match the training settings to `pdd_config.json`. This starts a fresh optimizer. Resuming at the saved step requires the optimizer and scheduler state.
 
 ### 3.6 Training with DeepSpeed-Zero-2
 
@@ -381,12 +405,33 @@ accelerate launch --mixed_precision="no" --use_deepspeed --deepspeed_config_file
   --train_data_dir=$DATA_DIR \
   --train_data_meta=$PROMPT_CACHE_META \
   --val_data_meta=$VAL_PROMPT_CACHE_META \
-  ... # the same train_pdd_lora.py arguments as the Quick Start
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_zero2_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --train_mode="fl2va" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 ### 3.7 Training Without DeepSpeed or FSDP
 
-**This approach is not recommended on 80 GB cards**: every GPU keeps a full ~62 GB transformer replica. PDD does not load Qwen3-VL, so DDP is lighter than `scripts/minimax_h3/train_lora.py`, but FSDP (**3.2**) is still the default. Drop `--use_fsdp` and the FSDP wrap flags from the Quick Start command; DDP resume reads `pdd.safetensors` plus `optimizer.pt` / `optimizer.bin`.
+DDP keeps a full copy of the frozen Transformer (about 62 GB) on each GPU. Online encoding also loads Qwen3-VL. On 80 GB GPUs, prefer the cached FSDP example in §3.2. The command below uses two GPUs and the prompt cache. Adjust `--num_processes` to match the number of GPUs.
 
 ```sh
 export MODEL_NAME="models/Diffusion_Transformer/MiniMax-H3"
@@ -395,13 +440,34 @@ export PROMPT_CACHE_META="datasets/minimax_h3_pdd_prompt_cache/outputs.json"
 export VAL_PROMPT_CACHE_META="datasets/minimax_h3_pdd_prompt_cache/outputs.json"
 NCCL_DEBUG=INFO
 
-accelerate launch --mixed_precision="no" scripts/minimax_h3/train_pdd_lora.py \
+accelerate launch --multi_gpu --num_processes=2 --mixed_precision="no" scripts/minimax_h3/train_pdd_lora.py \
   --pretrained_model_name_or_path=$MODEL_NAME \
   --enable_preprocess_training \
   --train_data_dir=$DATA_DIR \
   --train_data_meta=$PROMPT_CACHE_META \
   --val_data_meta=$VAL_PROMPT_CACHE_META \
-  ... # the same train_pdd_lora.py arguments as the Quick Start
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_ddp_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --train_mode="fl2va" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 ### 3.8 Multi-Machine Distributed Training
@@ -413,6 +479,8 @@ accelerate launch --mixed_precision="no" scripts/minimax_h3/train_pdd_lora.py \
 Assuming 2 machines with 8 GPUs each:
 
 **Machine 0 (Master)**:
+
+Replace `MASTER_ADDR` with the address of machine 0. Run the same block on both machines, setting `RANK=0` on machine 0 and `RANK=1` on machine 1. Both machines must share the same output directory.
 ```bash
 export MODEL_NAME="models/Diffusion_Transformer/MiniMax-H3"
 export DATA_DIR=""
@@ -438,16 +506,32 @@ accelerate launch --mixed_precision="no" --main_process_ip=$MASTER_ADDR --main_p
   --train_data_dir=$DATA_DIR \
   --train_data_meta=$PROMPT_CACHE_META \
   --val_data_meta=$VAL_PROMPT_CACHE_META \
-  ... # the same train_pdd_lora.py arguments as the Quick Start
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_multinode_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --train_mode="fl2va" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 **Machine 1 (Worker)**:
-```bash
-export RANK=1  # Note this is 1
-# Other environment variables identical to Machine 0
-
-# Use the same accelerate launch command as Machine 0
-```
+Run the block above on machine 1 with `export RANK=1` in place of `export RANK=0`. Keep the other variables and the launch command unchanged.
 
 #### 3.8.2 Multi-Machine Training Notes
 
@@ -463,9 +547,11 @@ export RANK=1  # Note this is 1
 
 ## 4. Inference Testing
 
-PDD inference attaches the parallel heads and LoRA from `pdd_ema.safetensors` (falling back to `pdd.safetensors` when EMA was not saved), then samples at `num_inference_steps` NFE. Use `examples/minimax_h3/predict_t2v.py`; do not set `lora_path` at the same time (`lora_path` and `pdd_lora_path` cannot be used together).
+In `examples/minimax_h3/predict_t2v.py`, set `pdd_lora_path` to a checkpoint directory and leave `lora_path = None`. A directory loads `pdd_ema.safetensors` first, then `pdd.safetensors`. To compare the live and EMA students, specify each file directly. For a legacy checkpoint, select `pdd_live.safetensors` explicitly to use the live student.
 
-The default recipe (`N = 32`, `L = 4`) runs at **8** inference steps. `num_inference_steps` must divide `pdd_num_steps` from `pdd_config.json`. If it is left at the teacher default of 40, the script snaps it to `N / L`.
+The loader checks the backbone LoRA and both output heads against the model and `pdd_config.json`. The video examples keep LoRA separate unless the memory mode includes `qfloat8`. In that case, they merge LoRA into the backbone before quantization and sharding. Both output heads still follow the sampling plan. A merged student cannot switch back to the frozen teacher.
+
+For `N = 32` and `L = 4`, use **8 steps**. Set `num_inference_steps = None` to use `N / L` or specify a positive divisor of `N`. If the teacher default (40 for T2V or I2V, 50 for Ref2VA) does not divide `N`, the script switches to `N / L`. Other invalid step counts raise an error.
 
 ### 4.1 Inference Parameters
 
@@ -482,8 +568,8 @@ The default recipe (`N = 32`, `L = 4`) runs at **8** inference steps. `num_infer
 | `model_name` | Model path | `models/Diffusion_Transformer/MiniMax-H3` |
 | `transformer_path` | Path to trained Transformer weights | `None` |
 | `vae_path` | Path to trained VAE weights | `None` |
-| `pdd_lora_path` | PDD checkpoint directory (loads `pdd_ema.safetensors` if present, else `pdd.safetensors`, plus `pdd_config.json`) or a `.safetensors` file | `output_dir_minimax_h3_pdd_lora/checkpoint-3000` |
-| `lora_path` | Turbo/PEFT LoRA; **cannot** be combined with `pdd_lora_path` | `None` |
+| `pdd_lora_path` | Video PDD checkpoint directory or weights file. Keep `pdd_config.json` alongside the file | `output_dir_minimax_h3_pdd_lora/checkpoint-3000` |
+| `lora_path` | Ordinary LoRA weights. Leave unset when using `pdd_lora_path` | `None` |
 | `sample_size` | Generated video resolution `[height, width]`; height/width must be multiples of 32. `None` uses MiniMax-H3's own 16:9 canvas (768x1344) | `[768, 1344]` |
 | `video_length` | Number of frames to generate, snapped up to the next `17*n+5` the video VAE can decode (duration stays between 0 and 16 seconds) | 124 |
 | `fps` | Frames per second (MiniMax-H3 generates at a fixed 24 fps) | 24 |
@@ -506,16 +592,12 @@ The default recipe (`N = 32`, `L = 4`) runs at **8** inference steps. `num_infer
 | `model_cpu_offload_and_qfloat8` | CPU offload + FP8 quantization | Medium-Low |
 | `model_group_offload` | Layer group offload between CPU/CUDA | Low |
 | `sequential_cpu_offload` | Offload each layer individually (slowest) | Lowest |
+| `text_encoder_offload` | Keep the Transformer on the GPU and offload the text encoder | Medium |
+| `text_encoder_offload_and_qfloat8` | Keep the FP8 Transformer on the GPU and offload the text encoder | Medium-low |
 
-> 💡 The transformer alone is 61.7 GB in bfloat16 and the Qwen3-VL conditioner is another 62.1 GB, so a single 80 GB card needs `model_cpu_offload` or `model_group_offload`. Inference *does* load the text encoder; training does not.
+> Single-GPU inference loads both the BF16 Transformer (about 62 GB) and Qwen3-VL (about 62 GB). On an 80 GB GPU, start with `model_cpu_offload` or `model_group_offload`.
 
 ### 4.2 Single GPU Inference
-
-Run single GPU inference with:
-
-```bash
-python examples/minimax_h3/predict_t2v.py
-```
 
 Edit `examples/minimax_h3/predict_t2v.py` according to your needs. For PDD inference, focus on these parameters:
 
@@ -532,10 +614,15 @@ lora_path = None
 num_inference_steps = 8
 # Write based on content to generate
 prompt = "A red fox trotting through a snowy pine forest, snow crunching underfoot"
-# ...
 ```
 
-Image-to-video and Ref2VA use the same `pdd_lora_path` field in `examples/minimax_h3/predict_i2v.py` and `examples/minimax_h3/predict_ref2va.py`. Ref2VA needs a checkpoint trained with `--train_mode=ref2va`.
+Run single GPU inference with:
+
+```bash
+python examples/minimax_h3/predict_t2v.py
+```
+
+`examples/minimax_h3/predict_i2v.py`, `examples/minimax_h3/predict_ref2va.py` and `examples/fastvideo/predict_t2v_minimax_h3.py` also accept `pdd_lora_path`. Match the backbone to the training run. Ref2VA requires a checkpoint trained with `--train_mode=ref2va`. For the six fixed image heads, see the [MiniMax-H3-Image guide](../minimax_h3_image/README_TRAIN_LORA.md).
 
 ### 4.3 Multi-GPU Parallel Inference
 
@@ -561,7 +648,8 @@ ring_degree = 1     # Sequence dimension parallelization
 **Configuration Principles**:
 - `ulysses_degree` must evenly divide the model's number of heads
 - `ring_degree` splits on sequence dimension, affecting communication overhead; avoid using it when heads can be divided
-- Multi-GPU runs through the xfuser sequence-parallel path and is **incompatible with the `*cpu_offload*` memory modes** (accelerate offload hooks own a single device); use `model_full_load` / `model_full_load_and_qfloat8` across GPUs there, with `fsdp_dit` / `fsdp_text_encoder` to save memory
+- With `fsdp_dit = True` and `fsdp_text_encoder = True`, start with `model_full_load` or `model_full_load_and_qfloat8`. For CPU offload without quantization, choose `model_cpu_offload` or `sequential_cpu_offload`. FSDP manages the Transformer and text encoder shards. The pipeline offloads the video and audio VAEs separately.
+- For a sharded FP8 Transformer, use `model_full_load_and_qfloat8` to keep the shards on the GPUs. `model_cpu_offload_and_qfloat8` does not enable FSDP CPU offload for those shards.
 - Sequence parallel needs a working FlashAttention. Without it, run independent single-GPU jobs (`CUDA_VISIBLE_DEVICES=i`, `ulysses_degree = 1`, `ring_degree = 1`) instead
 
 **Example Configurations**:

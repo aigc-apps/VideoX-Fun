@@ -351,7 +351,7 @@ sh scripts/{model_name}/train.sh
 
 > 補足説明：
 > - 音声駆動・参照系モデル（FantasyTalking、InfiniteTalk、Phantom、TaoMate-H3）は増分重みであり、対応する基盤ビデオ重みと音声エンコーダを同時にダウンロードする必要があります。
-> - TurboDiffusion方案はTurboWan系列の蒸留重みを公開済みです（上表参照）。Flex-Forcing、PDDなどその他の蒸留方案は公開重みがなく、`scripts/{model_name}/README_TRAIN*.md`で訓練後、`transformer_path`に指定して使用できます。
+> - TurboWan の重みは上表を参照してください。Flex-Forcing の学習方法は各モデルの学習ガイドに記載しています。[MiniMax-H3 動画 PDD](scripts/minimax_h3/README_TRAIN_PDD_LORA.md) の推論では、学習済みチェックポイントのディレクトリを `pdd_lora_path` に指定します。通常の LoRA には `lora_path`、Transformer 全体の重みには `transformer_path` を使います。[MiniMax-H3-Image](scripts/minimax_h3_image/README_TRAIN_LORA.md) には融合済みの PDD 出力ヘッドが 6 個付属しています。推論時に `output_head_type = "pdd"` を指定すると利用できます。
 > - 重み名は`models/Diffusion_Transformer/`下のフォルダ名と一対一で対応します。同じ系列内の各重みは互換性がないため、推論タスクに応じて選択してください。ここに掲載されていない重みは、本プロジェクトの訓練成果物、または上流の公式リポジトリから取得する必要があります。
 
 # 四、ビデオ作品

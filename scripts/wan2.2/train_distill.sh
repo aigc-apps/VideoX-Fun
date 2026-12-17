@@ -1,3 +1,5 @@
+# For Wan2.2-TI2V-5B, set MODEL_NAME to models/Diffusion_Transformer/Wan2.2-TI2V-5B
+# and use --config_path=config/wan2.2/wan_civitai_5b.yaml --boundary_type=full --train_mode=ti2v.
 export MODEL_NAME="models/Diffusion_Transformer/Wan2.2-I2V-A14B"
 export DATASET_NAME="datasets/internal_datasets/"
 export DATASET_META_NAME="datasets/internal_datasets/metadata.json"

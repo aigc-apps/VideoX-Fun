@@ -16,13 +16,13 @@ from ..utils.flex_chunking import (build_full_then_blocks_partitions,
                                    build_pyramid_partitions, chunk_boundaries,
                                    normalize_chunk_spec, uniform_chunks,
                                    validate_nested_partitions)
+from ..utils import (retrieve_timesteps, stochastic_sampling_step,
+                     stochastic_sampling_timesteps)
 from ..utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
                                 get_sampling_sigmas)
 from ..utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from .pipeline_wan_self_forcing import (WanSelfForcingPipeline,
-                                        WanSelfForcingPipelineOutput,
-                                        retrieve_timesteps,
-                                        stochastic_sampling_timesteps)
+                                        WanSelfForcingPipelineOutput)
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
@@ -713,12 +713,10 @@ class WanFlexForcingPipeline(WanSelfForcingPipeline):
 
                     if stochastic_sampling:
                         global_idx = step_idx + local_idx
-                        t_i = (timesteps[global_idx] / 1000).to(weight_dtype)
-                        t_i_1 = (timesteps[global_idx + 1] / 1000).to(weight_dtype)
-                        denoised_pred = noisy_input - flow_pred * t_i
-                        noisy_input = (1 - t_i_1) * denoised_pred + t_i_1 * torch.randn(
-                            denoised_pred.shape, dtype=denoised_pred.dtype,
-                            device=device, generator=generator)
+                        denoised_pred, noisy_input = stochastic_sampling_step(
+                            noisy_input, flow_pred, timesteps, global_idx, generator,
+                            weight_dtype=weight_dtype,
+                        )
                     else:
                         # Delegate to the scheduler's own step() so each sampler
                         # (Flow Euler, UniPC, DPM++) applies its multi-step
@@ -1173,12 +1171,10 @@ class WanFlexForcingPipeline(WanSelfForcingPipeline):
 
                 if stochastic_sampling:
                     global_idx = step_offset + local_idx
-                    t_i = (timesteps[global_idx] / 1000).to(weight_dtype)
-                    t_i_1 = (timesteps[global_idx + 1] / 1000).to(weight_dtype)
-                    edited = noisy_input - flow_pred * t_i
-                    noisy_input = (1 - t_i_1) * edited + t_i_1 * torch.randn(
-                        edited.shape, dtype=edited.dtype, device=device,
-                        generator=generator)
+                    edited, noisy_input = stochastic_sampling_step(
+                        noisy_input, flow_pred, timesteps, global_idx, generator,
+                        weight_dtype=weight_dtype,
+                    )
                 else:
                     # Delegate to the scheduler's own step(), exactly as
                     # `__call__` does. This refinement is a single linear span

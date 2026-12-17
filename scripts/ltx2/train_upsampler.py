@@ -23,12 +23,9 @@ import gc
 import logging
 import math
 import os
-import pickle
 import random
-import shutil
 import sys
 
-import accelerate
 import diffusers
 import numpy as np
 import torch
@@ -42,11 +39,8 @@ from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version, deprecate
 from diffusers.utils.torch_utils import is_compiled_module
 from einops import rearrange
-from packaging import version
-from PIL import Image
 from torch.utils.data import RandomSampler
 from torch.utils.tensorboard import SummaryWriter
-from torchvision import transforms
 from transformers.utils import ContextManagers
 
 import datasets
@@ -56,68 +50,31 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
-                             ASPECT_RATIO_RANDOM_CROP_PROB,
+from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
-                             ImageVideoDataset, ImageVideoSampler,
-                             RandomSampler, VideoDataset, get_closest_ratio,
-                             get_random_mask)
+                             ImageVideoSampler, RandomSampler, VideoDataset,
+                             get_sample_transform, get_video_sample_length,
+                             get_video_sample_size, to_pixel_values)
 from videox_fun.models import AutoencoderKLLTX2Video, LTX2LatentUpsamplerModel
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup, resume_from_checkpoint, save_checkpoint,
+                              compute_mse_loss,
                               FSDPEMA, PauseAwareTqdm,
                               build_trainable_optimizer_groups,
+                              clip_gradients,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_optimizer,
                               initialize_training_seed,
                               parse_trainable_module_learning_rates,
-                              save_videos_grid)
+                              save_videos_grid,
+                              register_checkpoint_hooks, register_ema_hooks,
+                              save_sanity_check)
 
 # Will error if the minimal version of diffusers is not installed.
 check_min_version("0.18.0.dev0")
 
 logger = get_logger(__name__, log_level="INFO")
 
-
-def get_random_downsample_ratio(sample_size, image_ratio=[],
-                                all_choices=False, rng=None):
-    def _create_special_list(length):
-        if length == 1:
-            return [1.0]
-        if length >= 2:
-            first_element = 0.75
-            remaining_sum = 1.0 - first_element
-            other_elements_value = remaining_sum / (length - 1)
-            special_list = [first_element] + [other_elements_value] * (length - 1)
-            return special_list
-
-    if sample_size >= 1536:
-        number_list = [1, 1.25, 1.5, 2, 2.5, 3] + image_ratio
-    elif sample_size >= 1024:
-        number_list = [1, 1.25, 1.5, 2] + image_ratio
-    elif sample_size >= 768:
-        number_list = [1, 1.25, 1.5] + image_ratio
-    elif sample_size >= 512:
-        number_list = [1] + image_ratio
-    else:
-        number_list = [1]
-
-    if all_choices:
-        return number_list
-
-    number_list_prob = np.array(_create_special_list(len(number_list)))
-    if rng is None:
-        return np.random.choice(number_list, p=number_list_prob)
-    else:
-        return rng.choice(number_list, p=number_list_prob)
-
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
 
 
 def log_validation(vae, latent_upsampler, args, accelerator, weight_dtype, global_step):
@@ -717,66 +674,17 @@ def main():
             ema_upsampler = EMAModel(ema_module.parameters(), model_cls=LTX2LatentUpsamplerModel, model_config=ema_module.config)
 
     # ==================== Save/Load Hooks ====================
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, "diffusion_pytorch_model.safetensors")
-                    accelerate_state_dict = {k: v.to(dtype=weight_dtype) for k, v in accelerate_state_dict.items()}
-                    save_file(accelerate_state_dict, safetensor_save_path, metadata={"format": "pt"})
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-                if args.use_ema:
-                    # Every rank joins the FULL_STATE_DICT all-gather inside.
-                    ema_upsampler.save_pretrained(os.path.join(output_dir, "latent_upsampler_ema"))
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_upsampler.load_pretrained(os.path.join(input_dir, "latent_upsampler_ema"))
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-        else:
-            def save_model_hook(models, weights, output_dir):
-                if accelerator.is_main_process:
-                    if args.use_ema:
-                        ema_upsampler.save_pretrained(os.path.join(output_dir, "latent_upsampler_ema"))
-                    models[0].save_pretrained(os.path.join(output_dir, "latent_upsampler"))
-                    if not args.use_deepspeed:
-                        weights.pop()
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_path = os.path.join(input_dir, "latent_upsampler_ema")
-                    load_model = LTX2LatentUpsamplerModel.from_pretrained(input_dir, subfolder="latent_upsampler_ema")
-                    load_ema = EMAModel(load_model.parameters(), model_cls=LTX2LatentUpsamplerModel, model_config=load_model.config)
-                    ema_upsampler.load_state_dict(load_ema.state_dict())
-                    ema_upsampler.to(accelerator.device)
-                    del load_model, load_ema
-
-                for i in range(len(models)):
-                    model = models.pop()
-                    load_model = LTX2LatentUpsamplerModel.from_pretrained(input_dir, subfolder="latent_upsampler")
-                    model.register_to_config(**load_model.config)
-                    model.load_state_dict(load_model.state_dict())
-                    del load_model
-
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, sampler=lambda: batch_sampler.sampler, get_epoch=lambda: epoch,
+        sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
+        model_cls=LTX2LatentUpsamplerModel, subfolder="latent_upsampler",
+        load_kwargs={},
+    )
+    if args.use_ema:
+        register_ema_hooks(
+            accelerator, ema_upsampler, model_cls=LTX2LatentUpsamplerModel,
+            subfolder="latent_upsampler_ema", load_kwargs={}, optional=False,
+        )
 
     if args.gradient_checkpointing:
         latent_upsampler.enable_gradient_checkpointing()
@@ -826,62 +734,36 @@ def main():
         )
 
         def collate_fn(examples):
-            new_examples = {}
-            new_examples["pixel_values"] = []
-            new_examples["pixel_values_low"] = []
+            closest_size, batch_video_length = get_video_sample_size(
+                examples,
+                args.video_sample_size,
+                args.video_sample_n_frames,
+                sample_n_frames_bucket_interval,
+                random_hw_adapt=args.random_hw_adapt,
+                rng=rng,
+                original_size_prob=0.75,
+                multiple=64,
+            )
+            batch_video_length = get_video_sample_length(
+                examples, batch_video_length, sample_n_frames_bucket_interval
+            )
 
-            pixel_value = examples[0]["pixel_values"]
-            f, h, w, c = np.shape(pixel_value)
+            new_examples = {"pixel_values": [], "pixel_values_low": []}
 
-            if args.random_hw_adapt:
-                random_downsample_ratio = get_random_downsample_ratio(args.video_sample_size, rng=rng)
-            else:
-                random_downsample_ratio = 1
-
-            aspect_ratio_sample_size_local = {key: [x / 512 * args.video_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-
-            closest_size, closest_ratio = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size_local)
-            closest_size = [int(x / 64) * 64 for x in closest_size]
-
-            min_example_length = min([example["pixel_values"].shape[0] for example in examples])
-            batch_video_length = int(min(args.video_sample_n_frames + sample_n_frames_bucket_interval, min_example_length))
-            batch_video_length = (batch_video_length - 1) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 1
-            if batch_video_length <= 0:
-                batch_video_length = 1
-
-            # Compute low-res target size (aligned to spatial_compression_ratio)
-            scale = spatial_scale
+            transform = get_sample_transform(closest_size, examples[0]["pixel_values"].shape[1:3])
             spatial_ratio = vae.config.spatial_compression_ratio
-            closest_size_list = list(map(lambda x: int(x), closest_size))
-            low_h = int(closest_size_list[0] / scale / spatial_ratio) * spatial_ratio
-            low_w = int(closest_size_list[1] / scale / spatial_ratio) * spatial_ratio
+            low_size      = [int(x / spatial_scale / spatial_ratio) * spatial_ratio for x in closest_size]
 
             for example in examples:
-                pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                pixel_values = pixel_values / 255.0
-
-                if closest_size_list[0] / h > closest_size_list[1] / w:
-                    resize_size = closest_size_list[0], int(w * closest_size_list[0] / h)
-                else:
-                    resize_size = int(h * closest_size_list[1] / w), closest_size_list[1]
-
-                # High-res transform
-                transform_hr = transforms.Compose([
-                    transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),
-                    transforms.CenterCrop(closest_size_list),
-                    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                ])
-                pixel_values_hr = transform_hr(pixel_values)[:batch_video_length]
-                new_examples["pixel_values"].append(pixel_values_hr)
-
-                # Low-res: spatially downsample from high-res frames
-                pixel_values_low = F.interpolate(
-                    pixel_values_hr, size=(low_h, low_w), mode='bilinear', align_corners=False
+                pixel_values = transform(to_pixel_values(example["pixel_values"]))[:batch_video_length]
+                new_examples["pixel_values"].append(pixel_values)
+                new_examples["pixel_values_low"].append(
+                    torch.nn.functional.interpolate(pixel_values, size=low_size, mode="bilinear", align_corners=False)
                 )
-                new_examples["pixel_values_low"].append(pixel_values_low)
 
-            new_examples["pixel_values"] = torch.stack(new_examples["pixel_values"])
+            new_examples["pixel_values"]     = torch.stack(new_examples["pixel_values"])
             new_examples["pixel_values_low"] = torch.stack(new_examples["pixel_values_low"])
+
             return new_examples
 
         train_dataloader = torch.utils.data.DataLoader(
@@ -954,41 +836,11 @@ def main():
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    global_step = 0
-    first_epoch = 0
 
-    # Resume from checkpoint
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run.")
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-            initial_global_step = global_step
-            pkl_path = os.path.join(os.path.join(args.output_dir, path), "sampler_pos_start.pkl")
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(os.path.join(args.output_dir, path))
-    else:
-        initial_global_step = 0
+    global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
 
     progress_bar = PauseAwareTqdm(
-        range(0, args.max_train_steps), initial=initial_global_step, desc="Steps",
+        range(0, args.max_train_steps), initial=global_step, desc="Steps",
         disable=not accelerator.is_local_main_process,
     )
 
@@ -997,17 +849,14 @@ def main():
     else:
         vae_stream_1 = None
 
+    epoch = first_epoch
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         batch_sampler.sampler.generator = torch.Generator().manual_seed(args.seed + epoch)
         for step, batch in enumerate(train_dataloader):
             # Sanity check
-            if epoch == first_epoch and step == 0:
-                pixel_values_check = batch['pixel_values'].cpu()
-                pixel_values_check = rearrange(pixel_values_check, "b f c h w -> b c f h w")
-                os.makedirs(os.path.join(args.output_dir, "sanity_check"), exist_ok=True)
-                for idx, pixel_value in enumerate(pixel_values_check):
-                    save_videos_grid(pixel_value[None, ...], f"{args.output_dir}/sanity_check/sample_{idx}.mp4", rescale=True)
+            if accelerator.is_main_process and epoch == first_epoch and step == 0:
+                save_sanity_check(batch, args.output_dir, global_step, name_template="sample_{idx}")
 
             with accelerator.accumulate(latent_upsampler):
                 pixel_values = batch["pixel_values"].to(weight_dtype)  # [B, F, C, H, W]
@@ -1046,7 +895,7 @@ def main():
                 predicted_latents = latent_upsampler(input_latents)
 
                 # 4. MSE Loss (in float32 for stability)
-                loss = F.mse_loss(predicted_latents.float(), gt_latents.float())
+                loss = compute_mse_loss(predicted_latents, gt_latents)
 
                 # Gather losses for logging
                 avg_loss = accelerator.gather(loss.repeat(args.train_batch_size)).mean()
@@ -1055,26 +904,14 @@ def main():
                 # Backpropagate
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    if not args.use_deepspeed and not args.use_fsdp:
-                        trainable_params_grads = [p.grad for p in trainable_params if p.grad is not None]
-                        if trainable_params_grads:
-                            trainable_params_total_norm = torch.norm(
-                                torch.stack([torch.norm(g.detach(), 2) for g in trainable_params_grads]), 2
-                            )
-                            max_grad_norm = linear_decay(
-                                args.max_grad_norm * args.initial_grad_norm_ratio,
-                                args.max_grad_norm, args.abnormal_norm_clip_start, global_step
-                            )
-                            if trainable_params_total_norm / max_grad_norm > 5 and global_step > args.abnormal_norm_clip_start:
-                                actual_max_grad_norm = max_grad_norm / min((trainable_params_total_norm / max_grad_norm), 10)
-                            else:
-                                actual_max_grad_norm = max_grad_norm
-                        else:
-                            actual_max_grad_norm = args.max_grad_norm
+                    if args.use_deepspeed or args.use_fsdp:
+                        accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
                     else:
-                        actual_max_grad_norm = args.max_grad_norm
-
-                    accelerator.clip_grad_norm_(trainable_params, actual_max_grad_norm)
+                        clip_gradients(
+                            accelerator, trainable_params, args.max_grad_norm, global_step,
+                            initial_grad_norm_ratio=args.initial_grad_norm_ratio,
+                            abnormal_norm_clip_start=args.abnormal_norm_clip_start,
+                        )
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
@@ -1091,27 +928,17 @@ def main():
                 # Checkpointing
                 if global_step % args.checkpointing_steps == 0:
                     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-                                logger.info(f"Removing {len(removing_checkpoints)} checkpoints")
-                                for removing_checkpoint in removing_checkpoints:
-                                    accelerator.defer_checkpoint_removal(os.path.join(args.output_dir, removing_checkpoint))
+                        defer_checkpoint_cleanup(accelerator, args)
 
                         gc.collect()
                         torch.cuda.empty_cache()
-                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         # Keep the checkpoint out of the progress bar rate: a minute-long save would
                         # otherwise land in the next step's interval and be shown as a slow step. The
                         # save also stages the whole state in host RAM (safetensors materializes every
                         # tensor as bytes) and leaves the freed blocks in the allocator caches, so the
                         # cache flushes run inside the same window.
                         with progress_bar.paused():
-                            accelerator.save_state(save_path)
+                            save_path = save_checkpoint(accelerator, args, global_step)
                             gc.collect()
                             torch.cuda.empty_cache()
                         logger.info(f"Saved state to {save_path}")
@@ -1162,8 +989,7 @@ def main():
     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
         gc.collect()
         torch.cuda.empty_cache()
-        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        accelerator.save_state(save_path)
+        save_path = save_checkpoint(accelerator, args, global_step)
         logger.info(f"Saved state to {save_path}")
 
     accelerator.end_training()

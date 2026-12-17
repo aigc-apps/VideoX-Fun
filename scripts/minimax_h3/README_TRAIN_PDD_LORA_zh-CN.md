@@ -2,9 +2,9 @@
 
 本文档提供 MiniMax-H3 的 Parallel Decoding Distillation（PDD，[arXiv 2607.26004](https://arxiv.org/abs/2607.26004)）LoRA 训练完整工作流，包括环境配置、条件 cache 准备、分布式训练和推理测试。
 
-> **注意**：MiniMax-H3 是一个音视频生成模型，可以同时生成视频和对应音频。PDD 训练是 **data-free** 的：从不读取目标视频。每个 rank 携带一条轨迹，用学生自己的预测向前滚动，并由同一骨干上的冻结教师监督。训练只需要缓存好的 Qwen3-VL 条件，因此约 62 GB 的文本编码器不会进入训练进程。
+> MiniMax-H3 同时生成视频和音频。**Data-free** PDD 使用冻结教师监督每个进程上的学生生成轨迹，无需目标视频或音频。训练需要提示词，`ref2va` 还需要参考媒体。只有启用 `--enable_preprocess_training` 读取缓存时，训练进程才无需加载 Qwen3-VL。
 
-PDD 把预训练 flow 模型变成 *parallel decoder*。采样区间被离散成 `N` 个 interval，再按大小 `L` 分块；一次网络前向预测下一块中每个 interval 的平均速度，因此生成每步前进 `L` 个 interval（`NFE = N / L`）。默认配方是 `N = 32`、`L = 4`（8 NFE）。学生就是教师自己的 transformer，两个最终头（`proj_out` / `audio_proj_out`）各重复 `N` 次；关掉 LoRA 仍是教师，不需要第二份 33 B 骨干。
+PDD 将采样日程划分为 `N` 个区间，每次前向推进 `L` 个区间。默认 `N = 32`、`L = 4`，共需 8 次前向。学生和教师共用冻结的 Transformer。学生训练主干 LoRA，并为 `proj_out` 和 `audio_proj_out` 各学习 `N` 个投影。教师前向时，训练脚本会停用 LoRA，切回原始视频和音频投影，结束后恢复学生配置。
 
 ---
 
@@ -78,9 +78,9 @@ PDD 是 **data-free** 的：学生轨迹从噪声采样，因此完全不读取�
 | `ref2va` | prompt + 参考媒体 | 用 `generate_ref2va_request_cache.py` 预编码，读取 `outputs.json` | 读取 request 标注（`load_requests`），现场编码 prompt + 参考 latent |
 
 - **Cache 路径**（适合长时间 / 反复训练）：Qwen3-VL embedding——`ref2va` 还有 VAE 编码的参考 latent——**只**预编码一次写入 safetensors，训练时约 62 GB 的条件器完全不加载。
-- **直接加载路径**（适合快速起步或 request 集较小）：没有单独的预处理步骤；训练进程加载约 62 GB 条件器（`ref2va` 还有两个 VAE），逐条现场编码。请开启 `--low_vram`，使其仅在编码时搬上 GPU。
+- **在线编码**时，训练进程加载 Qwen3-VL，每次重置轨迹时编码提示词。`ref2va` 还会用视频和音频 VAE 编码参考媒体。`--low_vram` 和分片的适用条件见 3.3 节。
 
-> 💡 两条路径都同时供训练轨迹和验证渲染使用——data-free PDD 没有 train/val 之分，因此 `--train_data_meta` 与 `--val_data_meta` 通常指向同一份标注（例如官方 `datasets/X-Fun-Videos-Audios-Demo`，标准测试数据，绝不用临时拼凑的 prompt 集）。
+> 示例用同一份条件数据跑训练和验证，方便检查流程。评估泛化效果时，请为 `--val_data_meta` 提供同格式、未参与训练的提示词或请求。
 
 ### 2.1 Data-free 条件
 
@@ -118,7 +118,7 @@ bash scripts/minimax_h3/generate_prompt_cache.sh
 bash scripts/minimax_h3/generate_ref2va_request_cache.sh
 ```
 
-每个启动器只运行一次 `accelerate launch ... generate_*_cache.py`：每个 rank 走标注的交错分片，已存在的 `.safetensors` 会被跳过（resume），最后由 rank0 写出 `outputs.json`。请先编辑各 `.sh` 顶部的 `MODEL_NAME` / `DATASET_META` / `CACHE_ROOT` 变量。
+在启动脚本中设置 `MODEL_NAME` 和 `CACHE_ROOT`。`fl2va` 使用 `DATASET_META`，`ref2va` 使用 `REQUEST_META`。每个进程处理一部分标注，跳过已有的 `.safetensors` 文件。最后由 0 号进程写出 `outputs.json`。
 
 > 💡 `--pretrained_model_name_or_path` 可以是转换后的 diffusers 布局，也可以是原始 MiniMax-H3 分区（例如 `MiniMax-H3/FL2VA`）。分词器从 `tokenizer/` 读取，processor 从 `processor/` 读取，条件器从 `text_encoder/` 读取。
 
@@ -168,7 +168,7 @@ hf download MiniMax-AI/MiniMax-H3 --local-dir models/Diffusion_Transformer/MiniM
 
 若已按 **2.3** 生成条件 cache、按 **3.1** 下载权重，可直接复制运行下面的命令。`scripts/minimax_h3/train_pdd_lora.sh` 是同一套 launch。
 
-推荐使用 FSDP：虽然 PDD 不加载 Qwen3-VL，冻结的 transformer 在 bfloat16 下仍约 62 GB，必须跨 GPU 切分——FSDP（`FULL_SHARD`）会切分权重，DeepSpeed-Zero-2 不会。
+缓存训练无需加载 Qwen3-VL，冻结的 BF16 Transformer 仍占约 62 GB。建议使用 FSDP `FULL_SHARD` 跨卡切分权重。DeepSpeed ZeRO-2 在每张卡上保留完整权重。
 
 必须使用 `--mixed_precision=no`。发布权重已将 `proj_out` / `audio_proj_out` 钉在 float32（`_keep_in_fp32_modules`）；由此构建的 parallel head 作为 float32 master 权重叠在 bfloat16 骨干上，训练过程不走 autocast。
 
@@ -215,15 +215,14 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --train_mode="fl2va" \
   --pdd_num_steps=32 \
   --pdd_block_size=4 \
-  --validation_steps=200 \
-  --resume_from_checkpoint=latest
+  --validation_steps=200
 ```
 
 #### 3.2.1 Ref2VA 训练
 
 `--train_mode=ref2va` 除 prompt 外还对参考媒体（图像 / 视频 / 音频）加以条件，并默认加载 `transformer_ref`。它可走任一条条件路径；下面两条命令都是在 FSDP 快速开始的基础上，只改动 mode / data 相关参数。
 
-**Route A —— 直接加载（无 request cache）。** 把 `--train_data_meta` 直接指向 request 标注：既可以是显式的 `{"prompt", "references"}` schema，也可以是官方 `X-Fun-Videos-Audios-Demo` 标注（其自身的视频 + 音频会被当作 reference，见 **2.4**）。训练进程会加载 Qwen3-VL 条件器与两个 VAE，对每条 request 现场编码，因此请保留 `--low_vram`——它们仅在编码时搬上 GPU。
+**Route A — 在线编码。** 将 `--train_data_meta` 指向含 `prompt` 和 `references` 的请求列表，或使用 `X-Fun-Videos-Audios-Demo` 标注（见 2.4 节）。示例数据中每条记录的视频和音频用作参考。下方 FSDP 示例会分片加载 Qwen3-VL，`--low_vram` 使 VAE 在编码参考媒体和验证时才搬到 GPU。
 
 ```bash
 export MODEL_NAME="models/Diffusion_Transformer/MiniMax-H3"
@@ -259,8 +258,7 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
   --pdd_num_steps=32 \
   --pdd_block_size=4 \
-  --validation_steps=200 \
-  --resume_from_checkpoint=latest
+  --validation_steps=200
 ```
 
 > ⚠️ Route A 会把约 62 GB 的 Qwen3-VL 条件器常驻在训练进程中（由 FSDP 与 transformer 一起切分），并在每次轨迹 reset 时用 VAE 编码该 request 的参考。若长时间或反复训练，请用 Route B 预编码一次，训练时就不再加载条件器。
@@ -286,7 +284,27 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --enable_preprocess_training \
   --train_data_meta=$REQUEST_CACHE_META \
   --val_data_meta=$REQUEST_CACHE_META \
-  ... # 其余参数与 Route A 相同
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_ref2va_cache_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 ### 3.3 PDD 训练参数
@@ -295,14 +313,14 @@ accelerate launch --mixed_precision="no" --use_fsdp \
 
 | 参数 | 说明 | 示例值 |
 |------|------|--------|
-| `--pdd_num_steps` | 网格大小 `N` | 32 |
+| `--pdd_num_steps` | 网格区间数 `N`，须能被 `--pdd_block_size` 和 `--validation_nfe` 整除 | 32 |
 | `--pdd_block_size` | `L_min`：携带状态每次前进的 interval 数（`NFE = N / L`） | 4 |
 | `--pdd_max_block_size` | `L_max`：抽 loss 目标时最宽的块。默认等于 `--pdd_block_size` | 4 |
 | `--pdd_solver` | 估计教师平均速度的 Runge-Kutta 方法：`euler` 或 `midpoint` | `midpoint` |
 | `--pdd_num_targets` | 一次学生前向在块内监督的下标 `k` 个数 | 2 |
 | `--rank` | LoRA 更新矩阵的维度 | 64 |
 | `--network_alpha` | LoRA 更新矩阵的缩放 | 64 |
-| `--target_name` | 施加 LoRA 的模块（逗号分隔） | `to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear` |
+| `--target_name` | 用逗号分隔的 Linear 层名称后缀。视频和音频输出头单独训练 | `to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear` |
 | `--learning_rate` | parallel head 的学习率 | 1e-5 |
 | `--lora_learning_rate` | 低秩更新的学习率 | 1e-4 |
 | `--use_ema` | 对可训练参数做 EMA；验证和 `pdd_ema.safetensors` 都用 EMA | 默认关闭 |
@@ -315,18 +333,18 @@ accelerate launch --mixed_precision="no" --use_fsdp \
 | `--pretrained_model_name_or_path` | 预训练模型路径 | `models/Diffusion_Transformer/MiniMax-H3` |
 | `--enable_preprocess_training` | 使用预处理好的 safetensors cache 训练，而非现场编码条件；`fl2va` 与 `ref2va` 都支持两条路径 | 开启 |
 | `--train_data_dir` | 拼接到 `--train_data_meta` 每个 `file_path` 之前的可选根目录；当其存的是仓库相对/绝对路径时留空 | `""` |
-| `--train_data_meta` | 加该参数时：cache 的 `outputs.json`。不加时：现场编码的标注（`fl2va`：`{"text": ...}`；`ref2va`：request 列表） | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
-| `--val_data_meta` | 与 `--train_data_meta` 一致：加该参数时用 cache 的 `outputs.json`，不加时用现场编码的标注（`fl2va`：`{"text": ...}`；`ref2va`：request 列表）。留空则跳过验证 | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
+| `--train_data_meta` | 必填。启用 `--enable_preprocess_training` 时填写缓存索引 `outputs.json`。在线编码时，`fl2va` 填写提示词标注，`ref2va` 填写请求列表 | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
+| `--val_data_meta` | 可选。输入格式与 `--train_data_meta` 相同，省略时跳过验证 | `datasets/minimax_h3_pdd_prompt_cache/outputs.json` |
 | `--train_mode` | `fl2va`（t2va 布局）或 `ref2va`（`transformer_ref` + 参考媒体）；两者都可走 cache 或直接加载路径 | `fl2va` |
 | `--transformer_subfolder` | Transformer 子目录。默认：`ref2va` 用 `transformer_ref`，否则 `transformer` | None |
 | `--train_batch_size` | 必须为 1：每个 rank 只携带一条轨迹 | 1 |
-| `--num_train_epochs` | 未指定 `--max_train_steps` 时的训练轮数。一轮对应条件集走一遍 | 100 |
+| `--num_train_epochs` | 未指定 `--max_train_steps` 时用于计算总更新步数。每个进程在重置轨迹时读取新的条件 | 100 |
 | `--max_train_steps` | 总优化步数。若设置则覆盖 `--num_train_epochs` | 3000 |
 | `--video_sample_n_frames` | 采样帧数，须符合视频 VAE 的 `17*n+5`（时长保持在 0 到 16 秒） | 124 |
 | `--video_sample_size` | 正方形画布尺寸（高 = 宽）；必须是 32 的倍数 | 1280 |
 | `--fix_sample_size` | 固定的 `[高, 宽]`，用于非正方形画布并覆盖 `--video_sample_size`；都必须是 32 的倍数 | 768 1344 |
 | `--gradient_accumulation_steps` | 梯度累积步数 | 1 |
-| `--checkpointing_steps` | 每 N 步保存一次 checkpoint | 200 |
+| `--checkpointing_steps` | 每 N 次更新保存一次。设为 0 时仅在训练结束时保存 | 200 |
 | `--seed` | 随机种子 | 43 |
 | `--output_dir` | 输出目录 | `output_dir_minimax_h3_pdd_lora` |
 | `--gradient_checkpointing` | 启用 activation checkpointing | - |
@@ -334,15 +352,16 @@ accelerate launch --mixed_precision="no" --use_fsdp \
 | `--mixed_precision` | 使用 `no`。parallel head 保持 float32，骨干为 bfloat16 | `no` |
 | `--adam_weight_decay` | AdamW weight decay | 0.0 |
 | `--max_grad_norm` | 梯度裁剪阈值 | 1.0 |
-| `--low_vram` | VAE 放在 CPU，仅在验证解码时搬到 GPU | - |
-| `--resume_from_checkpoint` | 从 checkpoint 恢复，`"latest"` 自动选最新 | `latest` |
-| `--validation_steps` | 每 N 步做一次验证 | 200 |
+| `--low_vram` | VAE 仅在编码参考媒体和验证时上卡。未分片的文本编码器仅在编码时上卡，已分片的文本编码器保持分片驻留 | 开启 |
+| `--save_state` | 单进程或 DDP 使用 Accelerate 训练状态格式。FSDP 和 DeepSpeed 始终使用该格式 | 默认关闭 |
+| `--resume_from_checkpoint` | 从 `checkpoint-N` 目录恢复，或用 `latest` 选择 `--output_dir` 下最新的检查点 | 默认不设置 |
+| `--validation_steps` | 每 N 次更新验证一次，设为 0 时跳过验证 | 200 |
 | `--validation_nfe` | 验证时学生的 NFE；必须整除 `--pdd_num_steps` | 8 |
 | `--video_loss_weight` / `--audio_loss_weight` | 视频 + 音频联合 MSE 的权重 | 0.5 / 0.5 |
 
 ### 3.4 训练验证
 
-验证 **不使用** `--validation_prompts`。它会按 rank 分片、以 `--validation_nfe` 生成 `--val_data_meta` 的每一条：加 `--enable_preprocess_training` 时是 cache 的 `outputs.json`，不加时是现场编码的标注——与训练路径一致，`fl2va`（prompt）与 `ref2va`（request）皆然。当 `--val_data_meta` 留空时跳过验证。
+验证按训练时的输入格式读取 `--val_data_meta`。路径为空或 `--validation_steps` 为 0 时跳过验证。开启 `--use_ema` 时使用 EMA 权重，否则使用当前学生权重。验证和推理共用视频与音频采样计划，每条请求从第一步重新开始。
 
 | 参数 | 说明 | 推荐值 |
 |------|------|--------|
@@ -353,16 +372,21 @@ accelerate launch --mixed_precision="no" --use_fsdp \
 
 ### 3.5 Checkpoint 布局
 
-每个 `checkpoint-{step}/` 包含：
+每个 `checkpoint-{step}/` 目录都包含学生权重和配置。其余文件取决于训练后端和 EMA 设置。
 
 | 文件 | 作用 |
 |------|------|
-| `pdd.safetensors` | 现场（非 EMA）收集后的可训练张量（parallel head + LoRA），供 DDP resume |
-| `pdd_ema.safetensors` | 开启 `--use_ema` 时的 EMA 导出；这是推理用文件 |
-| `pdd_config.json` | rank / alpha / targets / 网格，供 `examples/minimax_h3/predict_t2v.py` 读取 |
-| `optimizer.pt` / `scheduler.pt` / `scaler.pt` / `ema.pt` | DDP 训练器状态（Accelerate `--save_state` 写出的 `optimizer.bin` / `scheduler.bin` 在 resume 时同样接受） |
+| `pdd.safetensors` | 当前学生权重，包含主干 LoRA 和视频、音频并行输出头。没有 EMA 导出时，推理使用此文件 |
+| `pdd_ema.safetensors` | 启用 `--use_ema` 时导出的推理权重。示例命令默认关闭 EMA |
+| `pdd_config.json` | LoRA 秩、缩放参数、目标层和 PDD 网格配置。请与权重文件放在同一目录 |
+| `optimizer.pt`、`scheduler.pt` | 单进程或 DDP 的精简训练状态。使用梯度缩放器或 EMA 时，还会分别保存 `scaler.pt` 或 `ema.pt` |
+| Accelerate 训练状态 | 使用 FSDP、DeepSpeed 或 `--save_state` 时保存。请保留整个目录，包括优化器、调度器、适用的分片以及启用 EMA 时的 `training_ema_{rank}.pt` |
 
-FSDP stage 3 / ZeRO-3 还会把 `accelerator.save_state` 写进同一目录（自动 `--save_state`），并仍然导出一份收集后的 `pdd.safetensors`（现场权重）；开启 EMA 时另写 `pdd_ema.safetensors`。更早的 checkpoint 把现场权重存在 `pdd_live.safetensors`；DDP resume 在该文件存在时仍会读取它。
+续训时请沿用原模型、LoRA 目标层和秩、PDD 网格及并行配置。保持 `--output_dir` 不变，在训练命令末尾追加 `--resume_from_checkpoint=checkpoint-200` 或 `--resume_from_checkpoint=latest`。`--max_train_steps` 填写目标总步数。恢复后会重新初始化采样轨迹。
+
+旧版精简检查点用 `pdd_live.safetensors` 保存当前学生权重，`pdd.safetensors` 可能保存的是 EMA 权重。续训优先读取前者。启用 EMA 但缺少 EMA 训练状态时，脚本会用恢复后的学生权重初始化 EMA。
+
+单独导出的权重可以用于推理。要用它初始化新一轮训练，请在 `train_pdd_lora.py` 中指定 `--transformer_path`，并根据 `pdd_config.json` 设置训练参数。此时会新建优化器。若要从原步数续训，还需保留优化器和调度器状态。
 
 ### 3.6 使用 DeepSpeed-Zero-2 训练
 
@@ -381,12 +405,33 @@ accelerate launch --mixed_precision="no" --use_deepspeed --deepspeed_config_file
   --train_data_dir=$DATA_DIR \
   --train_data_meta=$PROMPT_CACHE_META \
   --val_data_meta=$VAL_PROMPT_CACHE_META \
-  ... # 与快速开始相同的 train_pdd_lora.py 参数
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_zero2_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --train_mode="fl2va" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 ### 3.7 不使用 DeepSpeed 或 FSDP 训练
 
-**不建议在 80 GB 卡上使用**：每张 GPU 仍会保留完整约 62 GB 的 transformer 副本。PDD 不加载 Qwen3-VL，因此 DDP 比 `scripts/minimax_h3/train_lora.py` 更轻，但默认仍应使用 FSDP（**3.2**）。从快速开始命令中去掉 `--use_fsdp` 和 FSDP wrap 参数即可；DDP resume 读取 `pdd.safetensors` 以及 `optimizer.pt` / `optimizer.bin`。
+DDP 在每张 GPU 上保留一份约 62 GB 的冻结 Transformer，在线编码还会加载 Qwen3-VL。80 GB 显卡建议优先使用 3.2 节的缓存加 FSDP 方案。下方命令使用两张 GPU 和提示词缓存，按实际卡数调整 `--num_processes`。
 
 ```sh
 export MODEL_NAME="models/Diffusion_Transformer/MiniMax-H3"
@@ -395,13 +440,34 @@ export PROMPT_CACHE_META="datasets/minimax_h3_pdd_prompt_cache/outputs.json"
 export VAL_PROMPT_CACHE_META="datasets/minimax_h3_pdd_prompt_cache/outputs.json"
 NCCL_DEBUG=INFO
 
-accelerate launch --mixed_precision="no" scripts/minimax_h3/train_pdd_lora.py \
+accelerate launch --multi_gpu --num_processes=2 --mixed_precision="no" scripts/minimax_h3/train_pdd_lora.py \
   --pretrained_model_name_or_path=$MODEL_NAME \
   --enable_preprocess_training \
   --train_data_dir=$DATA_DIR \
   --train_data_meta=$PROMPT_CACHE_META \
   --val_data_meta=$VAL_PROMPT_CACHE_META \
-  ... # 与快速开始相同的 train_pdd_lora.py 参数
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_ddp_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --train_mode="fl2va" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 ### 3.8 多机分布式训练
@@ -413,6 +479,8 @@ accelerate launch --mixed_precision="no" scripts/minimax_h3/train_pdd_lora.py \
 假设 2 台机器，每台 8 卡：
 
 **机器 0（Master）**：
+
+将 `MASTER_ADDR` 替换为机器 0 的地址。两台机器执行同一段命令，机器 0 设置 `RANK=0`，机器 1 设置 `RANK=1`。两台机器应使用同一共享输出目录。
 ```bash
 export MODEL_NAME="models/Diffusion_Transformer/MiniMax-H3"
 export DATA_DIR=""
@@ -438,16 +506,32 @@ accelerate launch --mixed_precision="no" --main_process_ip=$MASTER_ADDR --main_p
   --train_data_dir=$DATA_DIR \
   --train_data_meta=$PROMPT_CACHE_META \
   --val_data_meta=$VAL_PROMPT_CACHE_META \
-  ... # 与快速开始相同的 train_pdd_lora.py 参数
+  --video_sample_n_frames=124 \
+  --fix_sample_size 768 1344 \
+  --train_batch_size=1 \
+  --max_train_steps=3000 \
+  --checkpointing_steps=200 \
+  --learning_rate=1e-5 \
+  --lora_learning_rate=1e-4 \
+  --seed=43 \
+  --output_dir="output_dir_minimax_h3_pdd_multinode_lora" \
+  --gradient_checkpointing \
+  --gradient_checkpointing_save_on_cpu \
+  --mixed_precision="no" \
+  --adam_weight_decay=0.0 \
+  --max_grad_norm=1.0 \
+  --rank=64 \
+  --network_alpha=64 \
+  --low_vram \
+  --target_name="to_q,to_k,to_v,to_out.0,ff.net.0.proj,ff.net.2,adaln_proj.linear" \
+  --train_mode="fl2va" \
+  --pdd_num_steps=32 \
+  --pdd_block_size=4 \
+  --validation_steps=200
 ```
 
 **机器 1（Worker）**：
-```bash
-export RANK=1  # 注意这里是 1
-# 其余环境变量与机器 0 相同
-
-# 使用与机器 0 相同的 accelerate launch 命令
-```
+在机器 1 上执行上方命令，将 `export RANK=0` 替换为 `export RANK=1`。其余环境变量和启动命令保持一致。
 
 #### 3.8.2 多机训练注意事项
 
@@ -463,9 +547,11 @@ export RANK=1  # 注意这里是 1
 
 ## 四、推理测试
 
-PDD 推理从 `pdd_ema.safetensors` 挂上 parallel head 和 LoRA（没有 EMA 文件时回退到 `pdd.safetensors`），再按 `num_inference_steps` NFE 采样。使用 `examples/minimax_h3/predict_t2v.py`；不要同时设置 `lora_path`（`lora_path` 与 `pdd_lora_path` 不能一起用）。
+在 `examples/minimax_h3/predict_t2v.py` 中设置 `pdd_lora_path`，保持 `lora_path = None`。传入目录时优先加载 `pdd_ema.safetensors`，找不到时读取 `pdd.safetensors`。对比当前学生和 EMA 时，分别指定对应文件。旧版检查点要使用当前学生权重时，请直接指定 `pdd_live.safetensors`。
 
-默认配方（`N = 32`、`L = 4`）以 **8** 步推理。`num_inference_steps` 必须整除 `pdd_config.json` 中的 `pdd_num_steps`。若仍为教师默认的 40，脚本会自动改成 `N / L`。
+加载时会根据模型和 `pdd_config.json` 核对主干 LoRA 及视频、音频输出头。视频推理默认保留独立 LoRA。显存模式包含 `qfloat8` 时，脚本在量化和分片前将 LoRA 合入主干，两个输出头仍按采样计划计算。合并后的学生模型无法切回冻结教师。
+
+默认 `N = 32`、`L = 4`，使用 **8 步**。将 `num_inference_steps` 设为 `None` 可按 `N / L` 计算，也可直接指定 `N` 的正因数。若教师默认步数（T2V、I2V 为 40，Ref2VA 为 50）不能整除 `N`，脚本会改用 `N / L`。其他不合法的步数会报错。
 
 ### 4.1 推理参数
 
@@ -482,8 +568,8 @@ PDD 推理从 `pdd_ema.safetensors` 挂上 parallel head 和 LoRA（没有 EMA �
 | `model_name` | 模型路径 | `models/Diffusion_Transformer/MiniMax-H3` |
 | `transformer_path` | 训练好的 Transformer 权重路径 | `None` |
 | `vae_path` | 训练好的 VAE 权重路径 | `None` |
-| `pdd_lora_path` | PDD checkpoint 目录（优先加载 `pdd_ema.safetensors`，否则 `pdd.safetensors`，外加 `pdd_config.json`）或 `.safetensors` 文件 | `output_dir_minimax_h3_pdd_lora/checkpoint-3000` |
-| `lora_path` | Turbo/PEFT LoRA；**不能**与 `pdd_lora_path` 同时使用 | `None` |
+| `pdd_lora_path` | 视频 PDD 检查点目录或权重文件。请将 `pdd_config.json` 放在权重文件旁 | `output_dir_minimax_h3_pdd_lora/checkpoint-3000` |
+| `lora_path` | 普通 LoRA 权重。使用 `pdd_lora_path` 时请留空 | `None` |
 | `sample_size` | 生成视频分辨率 `[height, width]`；宽高必须是 32 的倍数。设为 `None` 时使用 MiniMax-H3 自带的 16:9 画布（768x1344） | `[768, 1344]` |
 | `video_length` | 生成帧数，会向上取整到视频 VAE 可解码的下一个 `17*n+5`（时长保持在 0 到 16 秒） | 124 |
 | `fps` | 每秒帧数（MiniMax-H3 固定以 24 fps 生成） | 24 |
@@ -506,16 +592,12 @@ PDD 推理从 `pdd_ema.safetensors` 挂上 parallel head 和 LoRA（没有 EMA �
 | `model_cpu_offload_and_qfloat8` | CPU 卸载 + FP8 量化 | 中低 |
 | `model_group_offload` | 层级分组在 CPU/CUDA 间换入换出 | 低 |
 | `sequential_cpu_offload` | 逐层卸载（最慢） | 最低 |
+| `text_encoder_offload` | Transformer 常驻 GPU，卸载文本编码器 | 中 |
+| `text_encoder_offload_and_qfloat8` | FP8 Transformer 常驻 GPU，卸载文本编码器 | 中低 |
 
-> 💡 transformer 在 bfloat16 下有 61.7 GB，Qwen3-VL 条件器还有 62.1 GB，因此单张 80 GB 卡需要使用 `model_cpu_offload` 或 `model_group_offload`。推理会加载文本编码器；训练不会。
+> 单卡推理会加载 BF16 Transformer 和 Qwen3-VL，两者各约 62 GB。使用 80 GB GPU 时建议先尝试 `model_cpu_offload` 或 `model_group_offload`。
 
 ### 4.2 单 GPU 推理
-
-运行单卡推理：
-
-```bash
-python examples/minimax_h3/predict_t2v.py
-```
 
 按需编辑 `examples/minimax_h3/predict_t2v.py`。PDD 推理请重点关注以下参数：
 
@@ -532,10 +614,15 @@ lora_path = None
 num_inference_steps = 8
 # 按要生成的内容填写
 prompt = "A red fox trotting through a snowy pine forest, snow crunching underfoot"
-# ...
 ```
 
-图生视频和 Ref2VA 在 `examples/minimax_h3/predict_i2v.py`、`examples/minimax_h3/predict_ref2va.py` 里使用同样的 `pdd_lora_path` 字段。Ref2VA 需要 `--train_mode=ref2va` 训出的 checkpoint。
+运行单卡推理：
+
+```bash
+python examples/minimax_h3/predict_t2v.py
+```
+
+`examples/minimax_h3/predict_i2v.py`、`examples/minimax_h3/predict_ref2va.py` 和 `examples/fastvideo/predict_t2v_minimax_h3.py` 也使用 `pdd_lora_path`。请沿用训练时的主干权重。Ref2VA 需要 `--train_mode=ref2va` 训练的检查点。图像模型的六个固定输出头请参考 [MiniMax-H3-Image 指南](../minimax_h3_image/README_TRAIN_LORA_zh-CN.md)。
 
 ### 4.3 多 GPU 并行推理
 
@@ -561,7 +648,8 @@ ring_degree = 1     # 序列维度并行
 **配置原则**：
 - `ulysses_degree` 必须能整除模型的注意力头数
 - `ring_degree` 在序列维切分，影响通信开销；头数能均分时尽量不用
-- 多卡走 xfuser 序列并行路径，与 `*cpu_offload*` 显存模式 **不兼容**（accelerate offload hook 占用单一 device）；此时用 `model_full_load` / `model_full_load_and_qfloat8`，并用 `fsdp_dit` / `fsdp_text_encoder` 省显存
+- 同时启用 `fsdp_dit = True` 和 `fsdp_text_encoder = True` 时，建议先用 `model_full_load` 或 `model_full_load_and_qfloat8`。不量化且需要卸载时，可选 `model_cpu_offload` 或 `sequential_cpu_offload`。FSDP 管理 Transformer 和文本编码器分片，管线单独卸载视频与音频 VAE。
+- 使用 FP8 分片时，可选择 `model_full_load_and_qfloat8` 让 Transformer 分片常驻 GPU。`model_cpu_offload_and_qfloat8` 不会为这些分片启用 FSDP 的 CPU 卸载。
 - 序列并行需要可用的 FlashAttention。没有时改为独立的单卡任务（`CUDA_VISIBLE_DEVICES=i`，`ulysses_degree = 1`，`ring_degree = 1`）
 
 **配置示例**：

@@ -26,9 +26,7 @@ import inspect
 import logging
 import math
 import os
-import pickle
 import random
-import shutil
 import sys
 import warnings
 
@@ -47,9 +45,7 @@ from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 from diffusers.optimization import get_scheduler
 from diffusers.training_utils import compute_density_for_timestep_sampling
 from diffusers.utils.torch_utils import is_compiled_module
-from packaging import version
 from PIL import Image
-from torchvision import transforms
 from transformers.utils import ContextManagers
 
 import datasets
@@ -62,7 +58,9 @@ for project_root in project_roots:
 from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoSampler, RandomSampler,
-                             VideoSpeechDataset, get_closest_ratio)
+                             VideoSpeechDataset, get_sample_transform,
+                             get_video_sample_length, get_video_sample_size,
+                             to_pixel_values)
 from videox_fun.models import (AutoencoderKLMiniMaxH3,
                                AutoencoderKLMiniMaxH3Audio,
                                MiniMaxH3Transformer3DModel, Qwen2TokenizerFast,
@@ -79,14 +77,18 @@ from videox_fun.pipeline.pipeline_minimax_h3 import (
     keyframe_condition_noise, normalize_ref2va_references,
     patchify_video_latents, prepare_keyframe_image, ref2va_condition_rows,
     video_latent_num_frames)
-from videox_fun.utils.training_utils import save_lora_weights
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup, resume_from_checkpoint, save_checkpoint,
+                              compute_flow_matching_loss,
                               MiniMaxH3Scheduler, PauseAwareTqdm,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision,
                               convert_peft_lora_to_kohya_lora, create_network,
                               create_optimizer, initialize_training_seed,
-                              save_videos_grid)
+                              save_lora_weights,
+                              save_videos_grid,
+                              register_checkpoint_hooks, save_peft_adapter,
+                              save_sanity_check)
 
 # Silences diffusers' `randn_tensor` notice about CPU generators producing CUDA tensors (the tensor is created
 # on CPU and moved to GPU; harmless, only a marginal speed note).
@@ -1029,18 +1031,7 @@ def main():
         network = network.to(weight_dtype)
         network.apply_to(text_encoder, transformer, args.train_text_encoder, True)
 
-        # Re-parent each LoRA module under its target layer so FSDP shards it with the enclosing
-        # MiniMaxH3TransformerBlock; keeping every LoRA weight in the root unit would leave them
-        # unsharded from forward through the whole backward. The duplicate registration under `network`
-        # must be dropped, otherwise the same parameter would live in two FSDP units. The org module
-        # reference was deleted by `apply_to`, but the patched bound method still carries it.
-        path_by_id = {id(m): n for n, m in transformer.named_modules()}
-        lora_save_keys = []
-        for lora in network.unet_loras:
-            org_module = lora.org_forward.__self__
-            setattr(org_module, "lora_adapter", lora)
-            network._modules.pop(lora.lora_name, None)
-            lora_save_keys.append((f"{path_by_id[id(org_module)]}.lora_adapter", lora.lora_name))
+        network.register_unet_adapters(transformer)
 
     if args.transformer_path is not None:
         print(f"From checkpoint: {args.transformer_path}")
@@ -1078,95 +1069,25 @@ def main():
             network_state_dict = get_peft_model_state_dict(model, state_dict)
         else:
             state_dict = model.state_dict() if state_dict is None else state_dict
-            network_state_dict = {}
-            for new_prefix, lora_name in lora_save_keys:
-                prefix = new_prefix + "."
-                for key, value in state_dict.items():
-                    if key.startswith(prefix):
-                        network_state_dict[f"{lora_name}.{key[len(prefix):]}"] = value
+            network_state_dict = network.unet_adapter_state_dict(state_dict)
         return {key: value.float() if value.is_floating_point() else value
                 for key, value in network_state_dict.items()}
 
     # ------------------------------------------------------------------ save / load hooks
     # `accelerate` 0.16.0+ supports custom saving hooks. peft weights are exported in both the native and the
     # kohya (`lora_unet_*`) spellings so the predict scripts and ComfyUI load them with zero changes.
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = gather_model_state(models[-1])
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model.safetensors")
-                    if args.use_peft_lora:
-                        network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(models[-1]), accelerate_state_dict)
-                        network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                        safetensor_kohya_format_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors")
-                        save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                    else:
-                        # The LoRA modules were re-parented under their target layers, so rebuild the original
-                        # kohya key names (`lora_unet_*`) from the recorded mapping instead of filtering `network`.
-                        network_state_dict = {}
-                        for new_prefix, lora_name in lora_save_keys:
-                            prefix = new_prefix + "."
-                            for key, value in accelerate_state_dict.items():
-                                if key.startswith(prefix):
-                                    network_state_dict[f"{lora_name}.{key[len(prefix):]}"] = value
-                    network_state_dict = {k: v.float() if v.is_floating_point() else v for k, v in network_state_dict.items()}
-                    save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt", **({"peft_lora_alpha": str(args.network_alpha)} if getattr(args, "use_peft_lora", False) else {})})
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
+    def save_lora_state_dict(model, state, output_dir):
+        adapter = gather_lora_state_dict(model, state)
+        if args.use_peft_lora:
+            save_peft_adapter(output_dir, adapter, args.network_alpha)
         else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = gather_model_state(models[-1])
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model.safetensors")
-                    if args.use_peft_lora:
-                        network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(models[-1]), accelerate_state_dict)
-                        network_state_dict_kohya = convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha)
-                        safetensor_kohya_format_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors")
-                        save_model(safetensor_kohya_format_save_path, network_state_dict_kohya)
-                    else:
-                        # The LoRA modules were re-parented under their target layers, so rebuild the original
-                        # kohya key names (`lora_unet_*`) from the recorded mapping instead of filtering `network`.
-                        network_state_dict = {}
-                        for new_prefix, lora_name in lora_save_keys:
-                            prefix = new_prefix + "."
-                            for key, value in accelerate_state_dict.items():
-                                if key.startswith(prefix):
-                                    network_state_dict[f"{lora_name}.{key[len(prefix):]}"] = value
-                    network_state_dict = {k: v.float() if v.is_floating_point() else v for k, v in network_state_dict.items()}
-                    save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt", **({"peft_lora_alpha": str(args.network_alpha)} if getattr(args, "use_peft_lora", False) else {})})
+            save_model(os.path.join(output_dir, "lora_diffusion_pytorch_model.safetensors"), adapter)
 
-                    if not args.use_deepspeed:
-                        for _ in range(len(weights)):
-                            weights.pop()
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, is_lora=True, sharded=fsdp_stage != 0 or zero_stage == 3,
+        get_state_dict_fn=accelerator.get_lora_state_dict, save_adapter_fn=save_lora_state_dict,
+        sampler=lambda: batch_sampler.sampler, get_epoch=lambda: epoch,
+    )
 
     if args.gradient_checkpointing:
         transformer.enable_gradient_checkpointing()
@@ -1247,156 +1168,62 @@ def main():
         )
 
         def collate_fn(examples):
-            def get_length_to_frame_num(token_length):
-                if args.video_sample_size > 256:
-                    sample_sizes = list(range(256, args.video_sample_size + 1, 128))
-
-                    if sample_sizes[-1] != args.video_sample_size:
-                        sample_sizes.append(args.video_sample_size)
-                else:
-                    sample_sizes = [args.video_sample_size]
-
-                length_to_frame_num = {
-                    sample_size: (min(token_length / sample_size / sample_size, args.video_sample_n_frames) - 5) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 5 for sample_size in sample_sizes
-                }
-
-                return length_to_frame_num
-
-            def get_random_downsample_ratio(sample_size, image_ratio=[],
-                                            all_choices=False, rng=None):
-                def _create_special_list(length):
-                    if length == 1:
-                        return [1.0]
-                    if length >= 2:
-                        first_element = 0.90
-                        remaining_sum = 1.0 - first_element
-                        other_elements_value = remaining_sum / (length - 1)
-                        special_list = [first_element] + [other_elements_value] * (length - 1)
-                        return special_list
-
-                if sample_size >= 1536:
-                    number_list = [1, 1.25, 1.5, 2, 2.5, 3] + image_ratio 
-                elif sample_size >= 1024:
-                    number_list = [1, 1.25, 1.5, 2] + image_ratio
-                elif sample_size >= 768:
-                    number_list = [1, 1.25, 1.5] + image_ratio
-                elif sample_size >= 512:
-                    number_list = [1] + image_ratio
-                else:
-                    number_list = [1]
-
-                if all_choices:
-                    return number_list
-
-                number_list_prob = np.array(_create_special_list(len(number_list)))
-                if rng is None:
-                    return np.random.choice(number_list, p=number_list_prob)
-                else:
-                    return rng.choice(number_list, p=number_list_prob)
-
-            # Get token length
-            target_token_length = args.video_sample_n_frames * args.token_sample_size * args.token_sample_size
-            length_to_frame_num = get_length_to_frame_num(target_token_length)
-
-            # Create new output
-            new_examples                 = {}
-            new_examples["pixel_values"] = []
-            new_examples["text"]         = []
-            new_examples["audio"]        = []
-            new_examples["fps"]          = []
-
-            # Get downsample ratio in image and videos
-            pixel_value     = examples[0]["pixel_values"]
-            f, h, w, c      = np.shape(pixel_value)
-
-            if args.random_hw_adapt:
-                if args.training_with_video_token_length:
-                    local_min_size = np.min(np.array([np.mean(np.array([np.shape(example["pixel_values"])[1], np.shape(example["pixel_values"])[2]])) for example in examples]))
-                    # The video will be resized to a lower resolution than its own.
-                    choice_list = [length for length in list(length_to_frame_num.keys()) if length < local_min_size * 1.25]
-                    if len(choice_list) == 0:
-                        choice_list = list(length_to_frame_num.keys())
-                    local_video_sample_size = np.random.choice(choice_list)
-                    batch_video_length = length_to_frame_num[local_video_sample_size]
-                    random_downsample_ratio = args.video_sample_size / local_video_sample_size
-                else:
-                    random_downsample_ratio = get_random_downsample_ratio(args.video_sample_size)
-                    batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-            else:
-                random_downsample_ratio = 1
-                batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-
-            aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-
-            if args.fix_sample_size is not None:
-                closest_size = [int(x / 32) * 32 for x in args.fix_sample_size]
-            else:
-                closest_size, closest_ratio = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
-                closest_size = [int(x / 32) * 32 for x in closest_size]
-
-            min_example_length = min(
-                [example["pixel_values"].shape[0] for example in examples]
+            closest_size, batch_video_length = get_video_sample_size(
+                examples,
+                args.video_sample_size,
+                args.video_sample_n_frames,
+                sample_n_frames_bucket_interval,
+                token_size=args.token_sample_size if args.training_with_video_token_length else None,
+                random_hw_adapt=args.random_hw_adapt,
+                multiple=32,
+                frame_start=5,
+                frame_offset=5,
+                fixed_size=args.fix_sample_size,
             )
-            # The 17n + 5 rounding below cannot invent frames: a sample shorter than the 5 the video VAE needs makes
-            # it land on a negative count, the floor to 5 further down then hides that, and the slice still yields
-            # only the few frames the sample holds — which surfaces much later as `video_latent_num_frames` rejecting
-            # a frame count that is not 17n + 5. Fail here, where the cause is still legible.
-            if min_example_length < 5:
-                raise ValueError(
-                    f"The shortest sample in this batch holds {min_example_length} frames; MiniMax-H3's video VAE "
-                    "encodes 17 * n + 5 frames and so needs at least 5. Drop the clips that yield fewer than 5 "
-                    "sampled frames from the training meta, or lower `--video_sample_stride`."
+
+            new_examples         = {"pixel_values": []}
+            new_examples["text"] = [example["text"] for example in examples]
+
+            transform = get_sample_transform(closest_size, examples[0]["pixel_values"].shape[1:3], normalize=False)
+
+            if min(len(example["pixel_values"]) for example in examples) < 5:
+                raise ValueError("MiniMax-H3 needs at least 5 frames per sample.")
+
+            batch_video_length = max(
+                5,
+                get_video_sample_length(
+                    examples, batch_video_length, sample_n_frames_bucket_interval, frame_offset=5
                 )
-            batch_video_length = int(min(batch_video_length, min_example_length))
-
-            # The MiniMax-H3 video VAE encodes 17n + 5 frames.
-            batch_video_length = (batch_video_length - 5) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 5
-
-            if batch_video_length < 5:
-                batch_video_length = 5
+            )
+            target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
+            new_examples["audio"] = []
 
             for example in examples:
-                # To 0~1
-                pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                pixel_values = pixel_values / 255.
-
-                # Get adapt hw for resize
-                if closest_size[0] / h > closest_size[1] / w:
-                    resize_size = closest_size[0], int(w * closest_size[0] / h)
-                else:
-                    resize_size = int(h * closest_size[1] / w), closest_size[1]
-
-                transform = transforms.Compose([
-                    transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                    transforms.CenterCrop(closest_size),
-                ])
-
-                new_examples["pixel_values"].append(transform(pixel_values)[:batch_video_length])
-                new_examples["text"].append(example["text"])
-
-                # The waveform is `(channels, num_samples)` on the stereo route, so the length is the last axis.
-                audio_length = example["audio"].shape[-1]
-                batch_audio_length = int(audio_length / pixel_values.size()[0] * batch_video_length)
-                # The `num_frames / fps` span the audio latent grid keys off, as in the inference pipeline.
-                target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
-                new_examples["audio"].append(
-                    resample_waveform_to_span(example["audio"][..., :batch_audio_length], target_audio_length)
+                new_examples["pixel_values"].append(
+                    transform(to_pixel_values(example["pixel_values"]))[:batch_video_length]
                 )
-                new_examples["fps"].append(example.get("fps", 24))
 
-            # Limit the number of frames to the same
-            new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
+                audio = example["audio"]
+                batch_audio_length = int(audio.shape[-1] / len(example["pixel_values"]) * batch_video_length)
+                new_examples["audio"].append(
+                    resample_waveform_to_span(audio[..., :batch_audio_length], target_audio_length)
+                )
 
-            # Pad audio to same length and stack
+            new_examples["pixel_values"] = torch.stack(new_examples["pixel_values"])
+
             max_audio_length = max(audio.shape[-1] for audio in new_examples["audio"])
-            new_examples["audio"] = torch.stack([
-                F.pad(audio, (0, max_audio_length - audio.shape[-1]))
-                for audio in new_examples["audio"]
-            ])
-            new_examples["fps"] = new_examples["fps"]
-            # Under `ref2va`, pass the references through (bs=1 so always one entry).
+            new_examples["audio"] = torch.stack(
+                [
+                    torch.nn.functional.pad(audio, (0, max_audio_length - audio.shape[-1]))
+                    for audio in new_examples["audio"]
+                ]
+            )
+
+            new_examples["fps"] = [example.get("fps", 24) for example in examples]
+
             if args.train_mode == "ref2va":
                 new_examples["references"] = [example.get("references") for example in examples]
+
             return new_examples
 
         # DataLoaders creation:
@@ -1418,56 +1245,45 @@ def main():
         )
 
         def collate_fn(examples):
-            # `VideoSpeechDataset` returns `[-1, 1]` pixels; MiniMax-H3 wants `[0, 1]` and ImageNet-normalizes the
-            # encoder input itself, so hand the loop `[0, 1]` and drop the rest. The audio waveform is sliced to the
-            # video span and right-padded to a common length so the batch stacks.
-            min_example_length = min(
-                [example["pixel_values"].shape[0] for example in examples]
+            new_examples         = {"pixel_values": []}
+            new_examples["text"] = [example["text"] for example in examples]
+
+            if min(len(example["pixel_values"]) for example in examples) < 5:
+                raise ValueError("MiniMax-H3 needs at least 5 frames per sample.")
+
+            batch_video_length = max(
+                5,
+                get_video_sample_length(
+                    examples, args.video_sample_n_frames, sample_n_frames_bucket_interval, frame_offset=5
+                ),
             )
-            if min_example_length < 5:
-                raise ValueError(f"The shortest sample holds {min_example_length} frames; MiniMax-H3 needs at least 5.")
-            batch_video_length = int(min(args.video_sample_n_frames, min_example_length))
-
-            # The MiniMax-H3 video VAE encodes 17n + 5 frames.
-            batch_video_length = (batch_video_length - 5) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 5
-
-            if batch_video_length < 5:
-                batch_video_length = 5
-
-            # Create new output
-            new_examples                 = {}
-            new_examples["pixel_values"] = []
-            new_examples["text"]         = []
-            new_examples["audio"]        = []
-            new_examples["fps"]          = []
+            target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
+            new_examples["audio"] = []
 
             for example in examples:
-                # To 0~1
-                pixel_values = example["pixel_values"][:batch_video_length]
-                new_examples["pixel_values"].append(pixel_values * 0.5 + 0.5)
-                new_examples["text"].append(example["text"])
+                new_examples["pixel_values"].append(example["pixel_values"][:batch_video_length] * 0.5 + 0.5)
 
-                audio_length = example["audio"].shape[-1]
-                batch_audio_length = int(audio_length / example["pixel_values"].shape[0] * batch_video_length)
-                target_audio_length = int(round(batch_video_length / MINIMAX_H3_FPS * audio_sr))
+                audio = example["audio"]
+                batch_audio_length = int(audio.shape[-1] / len(example["pixel_values"]) * batch_video_length)
                 new_examples["audio"].append(
-                    resample_waveform_to_span(example["audio"][..., :batch_audio_length], target_audio_length)
+                    resample_waveform_to_span(audio[..., :batch_audio_length], target_audio_length)
                 )
-                new_examples["fps"].append(example.get("fps", 24))
 
-            # Limit the number of frames to the same
-            new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
+            new_examples["pixel_values"] = torch.stack(new_examples["pixel_values"])
 
-            # Pad audio to same length and stack
             max_audio_length = max(audio.shape[-1] for audio in new_examples["audio"])
-            new_examples["audio"] = torch.stack([
-                F.pad(audio, (0, max_audio_length - audio.shape[-1]))
-                for audio in new_examples["audio"]
-            ])
-            new_examples["fps"] = new_examples["fps"]
-            # Under `ref2va`, pass the references through (bs=1 so always one entry).
+            new_examples["audio"] = torch.stack(
+                [
+                    torch.nn.functional.pad(audio, (0, max_audio_length - audio.shape[-1]))
+                    for audio in new_examples["audio"]
+                ]
+            )
+
+            new_examples["fps"] = [example.get("fps", 24) for example in examples]
+
             if args.train_mode == "ref2va":
                 new_examples["references"] = [example.get("references") for example in examples]
+
             return new_examples
 
         train_dataloader = torch.utils.data.DataLoader(
@@ -1591,46 +1407,7 @@ def main():
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
     logger.info(f"  Video / audio loss weights = {args.video_loss_weight} / {args.audio_loss_weight}")
 
-    global_step = 0
-    first_epoch = 0
-
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-
-            checkpoint_folder_path = os.path.join(args.output_dir, path)
-            pkl_path = os.path.join(checkpoint_folder_path, "sampler_pos_start.pkl")
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            print(f"Load pkl from {pkl_path}. Get first_epoch = {first_epoch}.")
-
-            accelerator.load_state(checkpoint_folder_path)
-
-    else:
-        initial_global_step = 0
+    global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
 
     def save_model(ckpt_file, state_dict):
         os.makedirs(args.output_dir, exist_ok=True)
@@ -1662,13 +1439,14 @@ def main():
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
-        initial=initial_global_step,
+        initial=global_step,
         desc="Steps",
         disable=not accelerator.is_local_main_process,
     )
 
     needs_offload_grad_reset = reset_fsdp_offload_grads
 
+    epoch = first_epoch
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         train_video_loss = 0.0
@@ -1677,13 +1455,8 @@ def main():
         batch_sampler.sampler.generator = torch.Generator().manual_seed(args.seed + epoch)
         for step, batch in enumerate(train_dataloader):
             # Sanity check: save the first batch so a glance at output_dir/sanity_check confirms the data pipe.
-            if epoch == first_epoch and step == 0:
-                pixel_values, texts = batch["pixel_values"].cpu(), batch["text"]
-                os.makedirs(os.path.join(args.output_dir, "sanity_check"), exist_ok=True)
-                for idx, (pixel_value, text) in enumerate(zip(pixel_values, texts)):
-                    pixel_value = pixel_value[None].permute(0, 2, 1, 3, 4)
-                    gif_name = "-".join(text.replace("/", "").split()[:10]) if not text == "" else f"{global_step}-{idx}"
-                    save_videos_grid(pixel_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}.mp4", rescale=False)
+            if accelerator.is_main_process and epoch == first_epoch and step == 0:
+                save_sanity_check(batch, args.output_dir, global_step, rescale=False)
 
             with accelerator.accumulate(transformer):
                 # Batch-level training (bs=1): the packed-sequence layout (text tokens + condition + audio +
@@ -1999,12 +1772,8 @@ def main():
                 # ~5e3 audio rows), so an equal weight gives every audio element roughly a hundred times the
                 # gradient of a video element; the two terms are logged separately below so a run that is being
                 # dragged by one modality is visible instead of hidden inside `train_loss`.
-                video_loss = F.mse_loss(
-                    video_output[0, num_condition_rows:].float(), target_rows.float(), reduction="mean"
-                )
-                audio_loss = F.mse_loss(
-                    audio_output[0, num_condition_audio_rows:].float(), audio_target_rows.float(), reduction="mean"
-                )
+                video_loss = compute_flow_matching_loss(video_output[0, num_condition_rows:], target_rows)
+                audio_loss = compute_flow_matching_loss(audio_output[0, num_condition_audio_rows:], audio_target_rows)
                 loss = args.video_loss_weight * video_loss + args.audio_loss_weight * audio_loss
 
                 # Gather the losses across all processes for logging (if we use distributed training).
@@ -2062,25 +1831,7 @@ def main():
 
                 if global_step % args.checkpointing_steps == 0:
                     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or (args.save_state and accelerator.num_processes > 1):
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                )
-                                logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                for removing_checkpoint in removing_checkpoints:
-                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                    accelerator.defer_checkpoint_removal(removing_checkpoint)
+                        defer_checkpoint_cleanup(accelerator, args)
                         gc.collect()
                         torch.cuda.empty_cache()
                         torch.cuda.ipc_collect()
@@ -2093,8 +1844,7 @@ def main():
                             if not args.save_state:
                                 export_lora_checkpoint(global_step)
                             else:
-                                accelerator_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-                                accelerator.save_state(accelerator_save_path)
+                                accelerator_save_path = save_checkpoint(accelerator, args, global_step)
                                 logger.info(f"Saved state to {accelerator_save_path}")
                             gc.collect()
                             torch.cuda.empty_cache()
@@ -2137,8 +1887,7 @@ def main():
         if not args.save_state:
             export_lora_checkpoint(global_step)
         else:
-            accelerator_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-            accelerator.save_state(accelerator_save_path)
+            accelerator_save_path = save_checkpoint(accelerator, args, global_step)
             logger.info(f"Saved state to {accelerator_save_path}")
 
     accelerator.end_training()

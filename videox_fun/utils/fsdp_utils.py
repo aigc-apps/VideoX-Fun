@@ -553,3 +553,160 @@ def prepare_fsdp2_shadow(model, accelerator):
                              keep_in_fp32_modules=getattr(model, "_keep_in_fp32_modules", ()))
     with preserve_fsdp2_module_precision(accelerator, (model,)):
         return fsdp2_prepare_model(accelerator, model)
+
+
+@contextmanager
+def preserve_fsdp2_lora_alpha(accelerator, args):
+    """Keep Kohya alpha buffers through Accelerate's meta-device FSDP2 load."""
+    plugin = getattr(accelerator.state, "fsdp_plugin", None)
+    use_meta_load = (
+        getattr(accelerator.distributed_type, "name", "") == "FSDP"
+        and getattr(plugin, "fsdp_version", 1) == 2
+        and getattr(plugin, "cpu_ram_efficient_loading", False)
+    )
+    changed = []
+    if use_meta_load:
+        import sys
+
+        # A model containing this class must already have loaded its module;
+        # do not import optional LoRA dependencies for unrelated FSDP models.
+        lora_module = sys.modules.get(f"{__package__}.lora_utils")
+        lora_type = getattr(lora_module, "LoRAModule", None)
+        seen = set()
+        for model in args if lora_type is not None else ():
+            if not isinstance(model, torch.nn.Module):
+                continue
+            for module in model.modules():
+                if (isinstance(module, lora_type) and id(module) not in seen
+                        and module._buffers.get("alpha") is not None
+                        and "alpha" not in module._non_persistent_buffers_set):
+                    seen.add(id(module))
+                    module._non_persistent_buffers_set.add("alpha")
+                    changed.append(module)
+    try:
+        yield
+    finally:
+        # Accelerate rematerializes non-persistent buffers after meta loading.
+        # Alpha is part of the Kohya checkpoint format, so restore persistence.
+        for module in changed:
+            module._non_persistent_buffers_set.discard("alpha")
+
+
+def cast_fsdp1_flat_parameters_to_bf16(accelerator, result):
+    """Undo Accelerate FSDP1 master upcasting before FSDP lazy initialization."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    if getattr(accelerator.distributed_type, "name", "") != "FSDP":
+        return
+    plugin = getattr(accelerator.state, "fsdp_plugin", None)
+    if getattr(plugin, "fsdp_version", 1) != 1:
+        return
+    objects = result if isinstance(result, (tuple, list)) else (result,)
+    seen = set()
+    for obj in objects:
+        if not isinstance(obj, torch.nn.Module):
+            continue
+        for unit in FSDP.fsdp_modules(obj):
+            if id(unit) in seen:
+                continue
+            seen.add(id(unit))
+            param = getattr(unit, "_flat_param", None)
+            if param is None or not param.requires_grad or param.dtype == torch.bfloat16:
+                continue
+            handle = getattr(unit, "_handle", None)
+            if param.device.type == "meta" or handle is None or not hasattr(handle, "_orig_param_dtype") or getattr(unit, "_is_root", None) is not None:
+                raise RuntimeError("Cannot safely set BF16 FSDP1 parameters before lazy initialization.")
+            param.data = param.data.to(torch.bfloat16)
+            handle._orig_param_dtype = torch.bfloat16
+
+
+def promote_fsdp1_flat_parameters(accelerator, result):
+    # Complete FP32 master promotion on Accelerate versions that lack it.
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    if getattr(accelerator.distributed_type, "name", "") != "FSDP":
+        return
+    plugin = getattr(accelerator.state, "fsdp_plugin", None)
+    if getattr(plugin, "fsdp_version", 1) != 1 or accelerator.mixed_precision not in ("fp16", "bf16"):
+        return
+    objects = result if isinstance(result, (tuple, list)) else (result,)
+    units, seen = [], set()
+    for obj in objects:
+        if not isinstance(obj, torch.nn.Module):
+            continue
+        for unit in FSDP.fsdp_modules(obj):
+            if id(unit) in seen:
+                continue
+            seen.add(id(unit))
+            param = getattr(unit, "_flat_param", None)
+            if param is None or not param.requires_grad or param.dtype not in (torch.float16, torch.bfloat16):
+                continue
+            handle = getattr(unit, "_handle", None)
+            if param.device.type == "meta" or handle is None or not hasattr(handle, "_orig_param_dtype"):
+                raise RuntimeError("Cannot safely promote this FSDP1 flat parameter to FP32.")
+            if getattr(unit, "_is_root", None) is not None:
+                raise RuntimeError("FSDP1 FP32 promotion must occur before lazy initialization.")
+            units.append((param, handle))
+    for param, handle in units:
+        # This matches Accelerate FSDP1 promotion and runs before lazy init.
+        param.data = param.data.to(torch.float32)
+        handle._orig_param_dtype = torch.float32
+
+
+def configure_fsdp1_optimizer_identity(accelerator, args):
+    # Optimizers in repository trainers are built before FSDP wrapping. Flat
+    # parameters cannot preserve their references or per-parameter groups.
+    import logging
+
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    if getattr(accelerator.distributed_type, "name", "") != "FSDP":
+        return
+    plugin = getattr(accelerator.state, "fsdp_plugin", None)
+    if getattr(plugin, "fsdp_version", 1) != 1 or getattr(plugin, "use_orig_params", False):
+        return
+    models = [obj for obj in args if isinstance(obj, torch.nn.Module) and not isinstance(obj, FSDP)]
+    optimizers = [obj for obj in args if isinstance(obj, torch.optim.Optimizer)]
+    parameters = {id(p) for model in models for p in model.parameters() if p.requires_grad}
+    if any(id(p) in parameters for optimizer in optimizers for group in optimizer.param_groups for p in group["params"]):
+        plugin.use_orig_params = True
+        if accelerator.is_main_process:
+            logging.getLogger(__name__).warning(
+                "FSDP use_orig_params enabled to preserve optimizer parameters and parameter groups created before prepare."
+            )
+
+
+def configure_declared_fsdp_precision(accelerator, args):
+    # Keep declared FP32 modules separate when FSDP1 flattens mixed weights.
+
+    if getattr(accelerator.distributed_type, "name", "") != "FSDP":
+        return
+    plugin = getattr(accelerator.state, "fsdp_plugin", None)
+    if getattr(plugin, "fsdp_version", 1) != 1:
+        return
+    models = [arg for arg in args if isinstance(arg, torch.nn.Module)
+              and getattr(arg, "_keep_in_fp32_modules", None)
+              and not getattr(arg, "_videox_fsdp_precision_configured", False)]
+    mixed = []
+    for model in models:
+        dtypes = {p.dtype for p in model.parameters() if p.is_floating_point()}
+        if torch.float32 in dtypes and dtypes.intersection((torch.float16, torch.bfloat16)):
+            mixed.append(model)
+    if not mixed:
+        return
+    if getattr(getattr(plugin, "cpu_offload", None), "offload_params", False):
+        # Keep the legacy uniform dtype for the separate CPU-offload path.
+        dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(
+            accelerator.mixed_precision, torch.float32
+        )
+        for model in mixed:
+            model.to(dtype=dtype)
+        return
+    if len(mixed) != 1:
+        raise RuntimeError("Mixed-dtype FSDP1 models must be prepared separately.")
+    model = mixed[0]
+    pinned = tuple(name for name, module in model.named_modules() if name and
+                   any(p.dtype == torch.float32 for p in module.parameters(recurse=False)))
+    if not pinned:
+        raise RuntimeError("Cannot safely separate model FP32 parameters for FSDP1.")
+    configure_fsdp_precision(model, accelerator, keep_in_fp32_modules=pinned)

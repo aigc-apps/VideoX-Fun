@@ -86,8 +86,10 @@ model_name          = "models/Diffusion_Transformer/Wan2.2-TI2V-5B"
 # Choose the sampler in "Flow", "Flow_Unipc", "Flow_DPM++"
 sampler_name        = "Flow_Unipc"
 # [NOTE]: Noise schedule shift parameter. Affects temporal dynamics. 
-# Used when the sampler is in "Flow_Unipc", "Flow_DPM++".
+# Used by stochastic sampling, Flow_Unipc and Flow_DPM++.
 shift               = 5
+# Set True for DMD checkpoints with num_inference_steps=4 and guidance_scale=1.0.
+stochastic_sampling = False
 
 # Load pretrained model if need
 # The transformer_path is used for low noise model, the transformer_high_path is used for high noise model.
@@ -254,7 +256,7 @@ if compile_dit:
 # is exactly the bookkeeping the old 30-line if/elif chain repeated per script.
 apply_gpu_memory_mode(pipeline, GPU_memory_mode, device, weight_dtype)
 
-coefficients = get_teacache_coefficients(model_name) if enable_teacache else None
+coefficients = get_teacache_coefficients(model_name) if enable_teacache and not stochastic_sampling else None
 if coefficients is not None:
     print(f"Enable TeaCache with threshold {teacache_threshold} and skip the first {num_skip_start_steps} steps.")
     pipeline.transformer.enable_teacache(
@@ -304,6 +306,7 @@ with torch.no_grad():
         video      = input_video,
         mask_video   = input_video_mask,
         shift = shift,
+        stochastic_sampling = stochastic_sampling,
     ).videos
 
 if lora_path is not None:

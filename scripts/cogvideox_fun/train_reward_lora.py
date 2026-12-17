@@ -22,7 +22,6 @@ import logging
 import math
 import os
 import random
-import shutil
 import sys
 from contextlib import contextmanager
 from typing import List, Optional, Union
@@ -49,7 +48,6 @@ from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version, deprecate, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
 from einops import rearrange
-from packaging import version
 from tqdm.auto import tqdm
 from transformers.utils import ContextManagers
 
@@ -68,12 +66,15 @@ from videox_fun.pipeline.pipeline_cogvideox_fun_inpaint import (
     CogVideoXFunInpaintPipeline, get_3d_rotary_pos_embed,
     get_resize_crop_region_for_grid)
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup,
                               PauseAwareTqdm,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_network,
                               create_optimizer, get_image_to_video_latent,
                               initialize_training_seed, merge_lora,
-                              save_videos_grid)
+                              save_videos_grid,
+                              register_reward_lora_hooks, resume_from_checkpoint,
+                              save_checkpoint)
 
 if is_wandb_available():
     import wandb
@@ -944,19 +945,7 @@ def main():
     vae_scale_factor_temporal = vae.config.temporal_compression_ratio
     num_channels_latent = vae.config.latent_channels
 
-    # `accelerate` 0.16.0 will have better support for customized saving
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        def save_model_hook(models, weights, output_dir):
-            if accelerator.is_main_process:
-                safetensor_save_path = os.path.join(output_dir, f"lora_diffusion_pytorch_model.safetensors")
-                accelerator.unwrap_model(models[-1]).save_weights(safetensor_save_path, torch.float32, None)
-                if not args.use_deepspeed:
-                    for _ in range(len(weights)):
-                        weights.pop()
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        # accelerator.register_load_state_pre_hook(load_model_hook)
+    register_reward_lora_hooks(accelerator, args, get_network=lambda: network, save_weights_only=True)
 
     if args.gradient_checkpointing:
         transformer3d.enable_gradient_checkpointing()
@@ -1076,38 +1065,8 @@ def main():
     first_epoch = 0
 
     # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            from safetensors.torch import load_file, safe_open
-            state_dict = load_file(os.path.join(os.path.join(args.output_dir, path), "lora_diffusion_pytorch_model.safetensors"))
-            m, u = accelerator.unwrap_model(network).load_state_dict(state_dict, strict=False)
-            print(f"missing keys: {len(m)}, unexpected keys: {len(u)}")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(os.path.join(args.output_dir, path))
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-            first_epoch = global_step // num_update_steps_per_epoch
-    else:
-        initial_global_step = 0
+    global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
+    initial_global_step = global_step
 
     # function for saving/removing
     def save_model(ckpt_file, unwrapped_nw):
@@ -1339,25 +1298,7 @@ def main():
                         if global_step % args.checkpointing_steps == 0:
                             # DeepSpeed requires saving weights on every device; saving weights only on the main process would cause issues.
                             if (args.use_deepspeed or accelerator.is_main_process) or (args.save_state and accelerator.num_processes > 1):
-                                # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                                if args.checkpoints_total_limit is not None:
-                                    checkpoints = os.listdir(args.output_dir)
-                                    checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                                    checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-
-                                    # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                                    if len(checkpoints) >= args.checkpoints_total_limit:
-                                        num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                        removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                        logger.info(
-                                            f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                        )
-                                        logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                        for removing_checkpoint in removing_checkpoints:
-                                            removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                            accelerator.defer_checkpoint_removal(removing_checkpoint)
+                                defer_checkpoint_cleanup(accelerator, args)
                                 
                                 gc.collect()
                                 torch.cuda.empty_cache()
@@ -1374,7 +1315,7 @@ def main():
                                         logger.info(f"Saved safetensor to {safetensor_save_path}")
                                     else:
                                         accelerator_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-                                        accelerator.save_state(accelerator_save_path)
+                                        save_checkpoint(accelerator, args, global_step)
                                         logger.info(f"Saved state to {accelerator_save_path}")
                                     gc.collect()
                                     torch.cuda.empty_cache()

@@ -22,7 +22,6 @@ import gc
 import logging
 import math
 import os
-import pickle
 import random
 import sys
 import warnings
@@ -32,7 +31,6 @@ import accelerate
 import diffusers
 import numpy as np
 import torch
-import torch.nn.functional as F
 import torch.utils.checkpoint
 import transformers
 from accelerate import Accelerator
@@ -44,9 +42,7 @@ from diffusers.optimization import get_scheduler
 from diffusers.training_utils import (compute_density_for_timestep_sampling,
                                       compute_loss_weighting_for_sd3)
 from diffusers.utils.torch_utils import is_compiled_module
-from packaging import version
 from PIL import Image
-from torchvision import transforms
 from transformers.utils import ContextManagers
 
 import datasets
@@ -59,7 +55,8 @@ for project_root in project_roots:
 from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageEditDataset, ImageVideoDataset,
-                             RandomSampler, get_closest_ratio)
+                             RandomSampler, get_sample_transform,
+                             get_image_sample_size, to_pixel_values)
 from videox_fun.models import (AutoencoderKLMiniMaxH3Image,
                                MiniMaxH3ImageTransformer2DModel,
                                Qwen2TokenizerFast,
@@ -75,17 +72,21 @@ from videox_fun.pipeline.pipeline_minimax_h3 import (
 from videox_fun.pipeline.pipeline_minimax_h3_image import \
     build_image_packed_sequence
 from videox_fun.utils import (MiniMaxH3Scheduler, PauseAwareTqdm,
+                              compute_flow_matching_loss,
                               add_training_precision_args, checkpoint_phase,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision,
                               convert_peft_lora_to_kohya_lora, create_network,
                               create_optimizer, get_image,
                               initialize_training_seed,
-                              load_training_generator_state,
                               preserve_validation_rng, prune_lora_exports,
                               resolve_resume_checkpoint,
                               restore_checkpoint_sampler_seed,
-                              save_lora_weights, save_training_generator_state)
+                              save_lora_weights,
+                              register_checkpoint_hooks, save_peft_adapter,
+                              save_checkpoint,
+                              resume_with_generator,
+                              save_sanity_check)
 
 # Silences diffusers' `randn_tensor` notice about CPU generators producing CUDA tensors (the tensor is created
 # on CPU and moved to GPU; harmless, only a marginal speed note).
@@ -729,18 +730,7 @@ def main():
         # can carry adapters.
         network.apply_to(text_encoder, transformer, False, True)
 
-        # Re-parent each LoRA module under its target layer so FSDP shards it with the enclosing
-        # MiniMaxH3TransformerBlock; keeping every LoRA weight in the root unit would leave them
-        # unsharded from forward through the whole backward. The duplicate registration under `network`
-        # must be dropped, otherwise the same parameter would live in two FSDP units. The org module
-        # reference was deleted by `apply_to`, but the patched bound method still carries it.
-        path_by_id = {id(m): n for n, m in transformer.named_modules()}
-        lora_save_keys = []
-        for lora in network.unet_loras:
-            org_module = lora.org_forward.__self__
-            setattr(org_module, "lora_adapter", lora)
-            network._modules.pop(lora.lora_name, None)
-            lora_save_keys.append((f"{path_by_id[id(org_module)]}.lora_adapter", lora.lora_name))
+        network.register_unet_adapters(transformer)
 
     if args.transformer_path is not None:
         print(f"From checkpoint: {args.transformer_path}")
@@ -785,83 +775,26 @@ def main():
             network_state_dict = get_peft_model_state_dict(model, state_dict)
         else:
             state_dict = model.state_dict() if state_dict is None else state_dict
-            network_state_dict = {}
-            for new_prefix, lora_name in lora_save_keys:
-                prefix = new_prefix + "."
-                for key, value in state_dict.items():
-                    if key.startswith(prefix):
-                        network_state_dict[f"{lora_name}.{key[len(prefix):]}"] = value
+            network_state_dict = network.unet_adapter_state_dict(state_dict)
         return {key: value.float() if value.is_floating_point() else value
                 for key, value in network_state_dict.items()}
 
     # ------------------------------------------------------------------ save / load hooks
     # `accelerate` 0.16.0+ supports custom saving hooks. peft weights are exported in both the native and the
     # kohya (`lora_unet_*`) spellings so the predict scripts and ComfyUI load them with zero changes.
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        def save_lora_state_dict(model, accelerate_state_dict, output_dir):
-            r"""Write one checkpoint's adapters out, once per LoRA spelling."""
-            network_state_dict = gather_lora_state_dict(model, accelerate_state_dict)
-            if args.use_peft_lora:
-                save_model(
-                    os.path.join(output_dir, "lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors"),
-                    convert_peft_lora_to_kohya_lora(network_state_dict, alpha=args.network_alpha),
-                )
-            save_model(os.path.join(output_dir, "lora_diffusion_pytorch_model.safetensors"), network_state_dict)
-
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                # Unlike the global PyTorch RNG, this independent generator is not
-                # included in Accelerate's random_states_<rank>.pkl.
-                checkpoint_phase(lambda: save_training_generator_state(
-                    os.path.join(output_dir, f"train_generator_state_{accelerator.process_index}.pt"),
-                    train_generator, args.seed,
-                ))
-                accelerate_state_dict = accelerator.get_lora_state_dict(models[-1])
-                if accelerator.is_main_process:
-                    save_lora_state_dict(models[-1], accelerate_state_dict, output_dir)
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([0, global_step // num_update_steps_per_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
+    def save_lora_state_dict(model, state, output_dir):
+        adapter = gather_lora_state_dict(model, state)
+        if args.use_peft_lora:
+            save_peft_adapter(output_dir, adapter, args.network_alpha)
         else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                # Unlike the global PyTorch RNG, this independent generator is not
-                # included in Accelerate's random_states_<rank>.pkl.
-                checkpoint_phase(lambda: save_training_generator_state(
-                    os.path.join(output_dir, f"train_generator_state_{accelerator.process_index}.pt"),
-                    train_generator, args.seed,
-                ))
-                accelerate_state_dict = accelerator.get_lora_state_dict(models[-1])
-                if accelerator.is_main_process:
-                    save_lora_state_dict(models[-1], accelerate_state_dict, output_dir)
+            save_model(os.path.join(output_dir, "lora_diffusion_pytorch_model.safetensors"), adapter)
 
-                    if not args.use_deepspeed:
-                        for _ in range(len(weights)):
-                            weights.pop()
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([0, global_step // num_update_steps_per_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, is_lora=True, sharded=fsdp_stage != 0 or zero_stage == 3,
+        get_state_dict_fn=accelerator.get_lora_state_dict, save_adapter_fn=save_lora_state_dict,
+        sampler=lambda: batch_sampler.sampler, get_train_generator=lambda: train_generator,
+        get_progress=lambda: (0, global_step // num_update_steps_per_epoch, None),
+    )
 
     if args.gradient_checkpointing:
         transformer.enable_gradient_checkpointing()
@@ -916,71 +849,26 @@ def main():
     )
 
     def collate_fn(examples):
-        def get_random_downsample_ratio(sample_size, image_ratio=[]):
-            def _create_special_list(length):
-                if length == 1:
-                    return [1.0]
-                first_element = 0.90
-                remaining_sum = 1.0 - first_element
-                return [first_element] + [remaining_sum / (length - 1)] * (length - 1)
+        closest_size = get_image_sample_size(
+            examples,
+            args.image_sample_size,
+            random_hw_adapt=args.random_hw_adapt,
+            fixed_size=args.fix_sample_size,
+            multiple=canvas_multiple if args.fix_sample_size is None else 1,
+        )
 
-            if sample_size >= 1536:
-                number_list = [1, 1.25, 1.5, 2, 2.5, 3] + image_ratio
-            elif sample_size >= 1024:
-                number_list = [1, 1.25, 1.5, 2] + image_ratio
-            elif sample_size >= 768:
-                number_list = [1, 1.25, 1.5] + image_ratio
-            else:
-                number_list = [1] + image_ratio
+        new_examples         = {"pixel_values": []}
+        new_examples["text"] = [example["text"] for example in examples]
 
-            number_list_prob = np.array(_create_special_list(len(number_list)))
-            return np.random.choice(number_list, p=number_list_prob)
-
-        # Create new output
-        new_examples                 = {}
-        new_examples["pixel_values"] = []
-        new_examples["text"]         = []
-        new_examples["source_pixel_values"] = []
-
-        # Get downsample ratio in image
-        pixel_value = examples[0]["pixel_values"]
-        f, h, w, c  = np.shape(pixel_value)
-
-        random_downsample_ratio = 1 if not args.random_hw_adapt else get_random_downsample_ratio(args.image_sample_size)
-        aspect_ratio_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-
-        if args.fix_sample_size is not None:
-            closest_size = args.fix_sample_size
-        else:
-            closest_size, _ = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
-            # The canvas has to survive the VAE's 16x compression and still hold whole 2x2 patches.
-            closest_size = [int(x / canvas_multiple) * canvas_multiple for x in closest_size]
+        transform = get_sample_transform(closest_size, examples[0]["pixel_values"].shape[1:3], normalize=False)
 
         for example in examples:
-            # To 0~1
-            pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-            pixel_values = pixel_values / 255.
+            pixel_values = transform(to_pixel_values(example["pixel_values"]))
+            new_examples["pixel_values"].append(pixel_values)
 
-            # Get adapt hw for resize. No `Normalize` here: MiniMax-H3's encoder is fed [0, 1] pixels and applies
-            # its own ImageNet mean / std, unlike the [0.5, 0.5] image families.
-            closest_size = list(map(lambda x: int(x), closest_size))
-            if closest_size[0] / h > closest_size[1] / w:
-                resize_size = closest_size[0], int(w * closest_size[0] / h)
-            else:
-                resize_size = int(h * closest_size[1] / w), closest_size[1]
+        new_examples["pixel_values"]        = torch.stack(new_examples["pixel_values"])
+        new_examples["source_pixel_values"] = [ex.get("source_pixel_values", []) for ex in examples]
 
-            transform = transforms.Compose([
-                transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),
-                transforms.CenterCrop(closest_size),
-            ])
-
-            new_examples["pixel_values"].append(transform(pixel_values))
-            new_examples["text"].append(example["text"])
-            # The references keep their own resolution, so they pass through as the uint8 arrays the dataset read.
-            new_examples["source_pixel_values"].append(example.get("source_pixel_values", []))
-
-        # Limit the number of frames to the same (an image is one frame, so the batch stacks directly)
-        new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
         return new_examples
 
     # DataLoaders creation:
@@ -1117,7 +1005,7 @@ def main():
     resume_batches = 0
 
     # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint:
+    if args.resume_from_checkpoint and not args.save_state:
         checkpoint_step, checkpoint_folder_path = resolve_resume_checkpoint(
             args.resume_from_checkpoint, args.output_dir, save_state=args.save_state
         )
@@ -1143,54 +1031,35 @@ def main():
             print(f"Resume at step {global_step}, epoch {first_epoch}, skipping {resume_batches} batches.")
 
             accelerator.print(f"Resuming from checkpoint {path}")
-            if args.save_state:
-                accelerator.load_state(checkpoint_folder_path)
-                # A prefetched sampler position is not the number of batches consumed;
-                # replay the epoch from its deterministic seed and skip consumed batches.
-                batch_sampler.sampler._pos_start = 0
-                generator_path = os.path.join(checkpoint_folder_path,
-                    f"train_generator_state_{accelerator.process_index}.pt")
-                if os.path.isfile(generator_path):
-                    train_generator.set_state(load_training_generator_state(generator_path)["noise_rng_state"])
-                else:
-                    # Legacy checkpoints lack this independent RNG; avoid replaying
-                    # the first segment. This cannot recover the exact old stream.
-                    seed = int(args.seed if args.seed is not None else train_generator.initial_seed())
-                    train_generator.manual_seed((seed + 10_000_019 * global_step + accelerator.process_index) % (2**63))
-                    logger.warning("Checkpoint lacks the independent training-noise RNG; using a fresh rank-specific stream.")
+            if args.use_fsdp:
+                raise ValueError("Resuming a standalone LoRA file under FSDP requires --save_state.")
+            # A bare LoRA file carries the adapters only: reload them and carry on with a fresh optimizer,
+            # which is also how a finished run is continued. The save renamed every module to its kohya
+            # `lora_unet_*` name, so undo that rename before handing the state dict to the transformer.
+            from safetensors.torch import load_file
+            if path.endswith(".safetensors"):
+                safetensor_path = checkpoint_folder_path
             else:
-                if args.use_fsdp:
-                    raise ValueError("Resuming a standalone LoRA file under FSDP requires --save_state.")
-                # A bare LoRA file carries the adapters only: reload them and carry on with a fresh optimizer,
-                # which is also how a finished run is continued. The save renamed every module to its kohya
-                # `lora_unet_*` name, so undo that rename before handing the state dict to the transformer.
-                from safetensors.torch import load_file
-                if path.endswith(".safetensors"):
-                    safetensor_path = checkpoint_folder_path
-                else:
-                    safetensor_path = os.path.join(checkpoint_folder_path, "lora_diffusion_pytorch_model.safetensors")
-                state_dict = load_file(safetensor_path, device=str(accelerator.device))
-                if not args.use_peft_lora:
-                    state_dict = {
-                        f"{new_prefix}.{key[len(lora_name) + 1:]}": value
-                        for new_prefix, lora_name in lora_save_keys
-                        for key, value in state_dict.items()
-                        if key.startswith(f"{lora_name}.")
-                    }
-                if args.use_peft_lora:
-                    incompatible = set_peft_model_state_dict(unwrap_model(transformer), state_dict)
-                    unexpected = incompatible.unexpected_keys
-                else:
-                    _, unexpected = unwrap_model(transformer).load_state_dict(state_dict, strict=False)
-                accelerator.print(
-                    f"Resumed {len(state_dict)} adapter tensors from {safetensor_path} "
-                    f"(unexpected keys: {len(unexpected)})."
-                )
-                seed = int(args.seed if args.seed is not None else train_generator.initial_seed())
-                train_generator.manual_seed((seed + 10_000_019 * global_step + accelerator.process_index) % (2**63))
-                logger.warning("LoRA-only checkpoint has no optimizer or training-noise RNG state; using a fresh stream.")
+                safetensor_path = os.path.join(checkpoint_folder_path, "lora_diffusion_pytorch_model.safetensors")
+            state_dict = load_file(safetensor_path, device=str(accelerator.device))
+            if args.use_peft_lora:
+                incompatible = set_peft_model_state_dict(unwrap_model(transformer), state_dict)
+                unexpected = incompatible.unexpected_keys
+            else:
+                network.load_unet_adapters(state_dict)
+                unexpected = []
+            accelerator.print(
+                f"Resumed {len(state_dict)} adapter tensors from {safetensor_path} "
+                f"(unexpected keys: {len(unexpected)})."
+            )
+            seed = int(args.seed if args.seed is not None else train_generator.initial_seed())
+            train_generator.manual_seed((seed + 10_000_019 * global_step + accelerator.process_index) % (2**63))
+            logger.warning("LoRA-only checkpoint has no optimizer or training-noise RNG state; using a fresh stream.")
     else:
-        initial_global_step = 0
+        global_step, first_epoch, resume_batches = resume_with_generator(
+            accelerator, args, train_dataloader, batch_sampler.sampler, train_generator, num_update_steps_per_epoch,
+        )
+        initial_global_step = global_step
 
     # function for saving
     def save_model(ckpt_file, state_dict):
@@ -1204,7 +1073,7 @@ def main():
         save_lora_weights(ckpt_file, state_dict, metadata=metadata)
         return ckpt_file
 
-    def save_checkpoint(step):
+    def save_training_state(step):
         r"""Persist the run at `step` — the adapters alone, or the full accelerator state beside them.
 
         Without `--save_state` a run is a single `checkpoint-{step}.safetensors` next to the output dir, loadable
@@ -1234,7 +1103,7 @@ def main():
                 write_export()
         else:
             accelerator_save_path = os.path.join(args.output_dir, f"checkpoint-{step}")
-            accelerator.save_state(accelerator_save_path)
+            save_checkpoint(accelerator, args, step)
             logger.info(f"Saved state to {accelerator_save_path}")
 
     progress_bar = PauseAwareTqdm(
@@ -1261,14 +1130,8 @@ def main():
                             if epoch == first_epoch and resume_batches else train_dataloader)
         for step, batch in enumerate(epoch_dataloader):
             # Sanity check: save the first batch so a glance at output_dir/sanity_check confirms the data pipe.
-            if epoch == first_epoch and step == 0:
-                os.makedirs(os.path.join(args.output_dir, "sanity_check"), exist_ok=True)
-                for idx, (pixel_value, text) in enumerate(zip(batch["pixel_values"].cpu(), batch["text"])):
-                    pixel_value = pixel_value[0].permute(1, 2, 0).numpy()
-                    gif_name = "-".join(text.replace("/", "").split()[:10]) if text else f"{global_step}-{idx}"
-                    Image.fromarray((pixel_value * 255).clip(0, 255).astype(np.uint8)).save(
-                        f"{args.output_dir}/sanity_check/{gif_name[:10]}.png"
-                    )
+            if accelerator.is_main_process and epoch == first_epoch and step == 0:
+                save_sanity_check(batch, args.output_dir, global_step, extension="png")
 
             with accelerator.accumulate(transformer):
                 # Batch-level training (bs=1): the packed-sequence layout (text tokens + reference rows + image rows)
@@ -1425,7 +1288,7 @@ def main():
 
                 # 6. MSE on the generated rows alone, in float32: the conditioning rows are re-imposed by
                 # construction and never supervised.
-                loss = F.mse_loss(image_output[0, num_condition_rows:].float(), target_rows.float(), reduction="mean")
+                loss = compute_flow_matching_loss(image_output[0, num_condition_rows:], target_rows)
                 if args.weighting_scheme in ("sigma_sqrt", "cosmap"):
                     loss_sigma = shifted
                     if args.weighting_scheme == "sigma_sqrt":
@@ -1506,7 +1369,7 @@ def main():
                         # state in host RAM (safetensors materializes every tensor as bytes) and leaves the freed
                         # blocks in the allocator caches, so the cache flushes run inside the same window.
                         with progress_bar.paused():
-                            save_checkpoint(global_step)
+                            save_training_state(global_step)
                             last_checkpoint_step = global_step
                             gc.collect()
                             torch.cuda.empty_cache()
@@ -1546,7 +1409,7 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-        save_checkpoint(global_step)
+        save_training_state(global_step)
 
     accelerator.end_training()
 

@@ -683,13 +683,7 @@ class AutoencoderTinyWan(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
     @classmethod
     def from_pretrained(cls, pretrained_model_path, additional_kwargs=None, **kwargs):
-        def filter_kwargs(cls, kwargs):
-            import inspect
-
-            sig = inspect.signature(cls.__init__)
-            valid_params = set(sig.parameters.keys()) - {'self', 'cls'}
-            filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-            return filtered_kwargs
+        from ..utils import filter_kwargs
 
         pretrained_model_path = os.fspath(pretrained_model_path)
         subfolder = kwargs.pop("subfolder", None)

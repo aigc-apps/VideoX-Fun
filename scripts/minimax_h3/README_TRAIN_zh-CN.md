@@ -21,6 +21,7 @@
   - [3.5 使用 DeepSpeed-Zero-2 训练](#35-使用-deepspeed-zero-2-训练)
   - [3.6 不使用 DeepSpeed 或 FSDP 训练](#36-不使用-deepspeed-或-fsdp-训练)
   - [3.7 多机分布式训练](#37-多机分布式训练)
+  - [3.8 混合精度和断点续训](#38-混合精度和断点续训)
 - [四、推理测试](#四推理测试)
   - [4.1 推理参数](#41-推理参数)
   - [4.2 单 GPU 推理](#42-单-gpu-推理)
@@ -559,6 +560,8 @@ FSDP1 分片优化器恢复兼容补丁按运行时接口能力启用，接口�
 | `model_cpu_offload_and_qfloat8` | CPU 卸载 + FP8 量化 | 中低 |
 | `model_group_offload` | 层级分组在 CPU/CUDA 间换入换出 | 低 |
 | `sequential_cpu_offload` | 逐层卸载（最慢） | 最低 |
+| `text_encoder_offload` | Transformer 常驻 GPU，卸载文本编码器 | 中 |
+| `text_encoder_offload_and_qfloat8` | FP8 Transformer 常驻 GPU，卸载文本编码器 | 中低 |
 
 > 💡 transformer 在 bfloat16 下有 61.7 GB，Qwen3-VL 条件器还有 62.1 GB，因此单张 80 GB 卡需要使用 `model_cpu_offload` 或 `model_group_offload`。
 
@@ -608,7 +611,8 @@ ring_degree = 1     # 序列维度并行
 **配置原则**：
 - `ulysses_degree` 必须能整除模型的注意力头数
 - `ring_degree` 在序列维度切分，会影响通信开销；头数能整除时尽量不用
-- 多卡走 xfuser 序列并行路径，**与 `*cpu_offload*` 显存模式不兼容**（accelerate 的 offload hook 绑定单一设备）；多卡时请使用 `model_full_load` / `model_full_load_and_qfloat8`，并用 `fsdp_dit` / `fsdp_text_encoder` 节省显存
+- 同时启用 `fsdp_dit = True` 和 `fsdp_text_encoder = True` 时，建议先用 `model_full_load` 或 `model_full_load_and_qfloat8`。不量化且需要卸载时，可选 `model_cpu_offload` 或 `sequential_cpu_offload`。FSDP 管理 Transformer 和文本编码器分片，管线单独卸载视频与音频 VAE。
+- 使用 FP8 分片时，可选择 `model_full_load_and_qfloat8` 让 Transformer 分片常驻 GPU。`model_cpu_offload_and_qfloat8` 不会为这些分片启用 FSDP 的 CPU 卸载。
 
 **配置示例**：
 

@@ -282,7 +282,8 @@ accelerate launch --mixed_precision="bf16" --use_fsdp --fsdp_auto_wrap_policy TR
 | `--low_vram` | Keep VAE and conditioner on CPU, move to GPU only while encoding | - |
 | `--train_mode` | `t2v` (text only) or `fl2va` (first-frame keyframe conditioning, the keyframe taken from the training sample itself) | `fl2va` |
 | `--t2v_ratio` | Under `--train_mode=fl2va`, the fraction of steps that drop the keyframe and train t2v instead, so one run keeps both conditionings. Must be in [0, 1] and only applies to fl2va; 0 trains fl2va only | 0.25 |
-| `--resume_from_checkpoint` | Resume training from checkpoint path, use `"latest"` to auto-select latest | None |
+| `--save_state` | Save a resumable directory alongside its LoRA export. FSDP full sharding and ZeRO-3 enable this automatically | Optional |
+| `--resume_from_checkpoint` | Restore a training directory such as `checkpoint-50`. Use `latest` to select the most recent one in `--output_dir` | Unset |
 | `--validation_steps` | Execute validation every N steps | 2000 |
 | `--validation_epochs` | Execute validation every N epochs | 5 |
 | `--validation_prompts` | Prompts used during validation | `"A man in a blue blazer..."` |
@@ -498,6 +499,8 @@ NCCL_DEBUG=INFO
 
 ## 4. Inference Testing
 
+The FSDP quick start writes `checkpoint-50/lora_diffusion_pytorch_model.safetensors` at step 50. Without `--save_state`, the trainer exports `checkpoint-50.safetensors` directly under `--output_dir`. For inference, set `lora_path` to the Kohya or PEFT file and leave `pdd_lora_path = None`. To resume training, keep the full checkpoint directory. For a video PDD checkpoint, follow the [PDD guide](README_TRAIN_PDD_LORA.md).
+
 ### 4.1 Inference Parameters
 
 **Key Parameter Descriptions**:
@@ -513,7 +516,7 @@ NCCL_DEBUG=INFO
 | `model_name` | Model path | `models/Diffusion_Transformer/MiniMax-H3` |
 | `transformer_path` | Path to trained Transformer weights | `None` |
 | `vae_path` | Path to trained VAE weights | `None` |
-| `lora_path` | LoRA weights path | `output_dir_minimax_h3_lora/checkpoint-xxx/lora_diffusion_pytorch_model.safetensors` |
+| `lora_path` | LoRA weights path | `output_dir_minimax_h3_lora/checkpoint-50/lora_diffusion_pytorch_model.safetensors` |
 | `sample_size` | Generated video resolution `[height, width]`; height/width must be multiples of 32. `None` uses MiniMax-H3's own 16:9 canvas (768x1344) | `[704, 1280]` |
 | `video_length` | Number of frames to generate, snapped up to the next `17*n+5` the video VAE can decode (duration stays between 0 and 16 seconds) | 124 |
 | `fps` | Frames per second (MiniMax-H3 generates at a fixed 24 fps) | 24 |
@@ -537,16 +540,12 @@ NCCL_DEBUG=INFO
 | `model_cpu_offload_and_qfloat8` | CPU offload + FP8 quantization | Medium-Low |
 | `model_group_offload` | Layer group offload between CPU/CUDA | Low |
 | `sequential_cpu_offload` | Offload each layer individually (slowest) | Lowest |
+| `text_encoder_offload` | Keep the Transformer on the GPU and offload the text encoder | Medium |
+| `text_encoder_offload_and_qfloat8` | Keep the FP8 Transformer on the GPU and offload the text encoder | Medium-low |
 
 > 💡 The transformer alone is 61.7 GB in bfloat16 and the Qwen3-VL conditioner is another 62.1 GB, so a single 80 GB card needs `model_cpu_offload` or `model_group_offload`.
 
 ### 4.2 Single GPU Inference
-
-Run single GPU inference with:
-
-```bash
-python examples/minimax_h3/predict_t2v.py
-```
 
 Edit `examples/minimax_h3/predict_t2v.py` according to your needs. For LoRA inference, focus on these parameters:
 
@@ -555,13 +554,19 @@ Edit `examples/minimax_h3/predict_t2v.py` according to your needs. For LoRA infe
 GPU_memory_mode = "model_cpu_offload"
 # Your actual model path
 model_name = "models/Diffusion_Transformer/MiniMax-H3"  
-# LoRA weights path, e.g. "output_dir_minimax_h3_lora/checkpoint-xxx/lora_diffusion_pytorch_model.safetensors"
-lora_path = None
+# Use the adapter exported at the selected step.
+lora_path = "output_dir_minimax_h3_lora/checkpoint-50/lora_diffusion_pytorch_model.safetensors"
+pdd_lora_path = None
 # LoRA weight strength
 lora_weight = 0.55  
 # Write based on content to generate
 prompt = "A red fox trotting through a snowy pine forest, snow crunching underfoot"  
-# ...
+```
+
+Run single GPU inference with:
+
+```bash
+python examples/minimax_h3/predict_t2v.py
 ```
 
 ### 4.3 Multi-GPU Parallel Inference
@@ -588,7 +593,8 @@ ring_degree = 1     # Sequence dimension parallelization
 **Configuration Principles**:
 - `ulysses_degree` must evenly divide the model's number of heads
 - `ring_degree` splits on sequence dimension, affecting communication overhead; avoid using it when heads can be divided
-- Multi-GPU runs through the xfuser sequence-parallel path and is **incompatible with the `*cpu_offload*` memory modes** (accelerate offload hooks own a single device); use `model_full_load` / `model_full_load_and_qfloat8` across GPUs there, with `fsdp_dit` / `fsdp_text_encoder` to save memory
+- With `fsdp_dit = True` and `fsdp_text_encoder = True`, start with `model_full_load` or `model_full_load_and_qfloat8`. For CPU offload without quantization, choose `model_cpu_offload` or `sequential_cpu_offload`. FSDP manages the Transformer and text encoder shards. The pipeline offloads the video and audio VAEs separately.
+- For a sharded FP8 Transformer, use `model_full_load_and_qfloat8` to keep the shards on the GPUs. `model_cpu_offload_and_qfloat8` does not enable FSDP CPU offload for those shards.
 
 **Example Configurations**:
 

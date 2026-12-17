@@ -29,7 +29,6 @@ import accelerate
 import diffusers
 import numpy as np
 import torch
-import torch.nn.functional as F
 import transformers
 from accelerate import Accelerator
 from accelerate.logging import get_logger
@@ -40,11 +39,9 @@ from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version
 from einops import rearrange
 from omegaconf import OmegaConf
-from packaging import version
 from peft import LoraConfig, get_peft_model_state_dict, inject_adapter_in_model, set_peft_model_state_dict
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
 from torch.utils.tensorboard import SummaryWriter
-from torchvision import transforms
 from transformers import AutoTokenizer
 from transformers.utils import ContextManagers
 
@@ -55,19 +52,24 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
-                             ASPECT_RATIO_RANDOM_CROP_PROB,
+from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoDataset, RandomSampler,
-                             get_closest_ratio)
+                             get_sample_transform, get_video_sample_length,
+                             get_video_sample_size, to_pixel_values)
 from videox_fun.models import (AutoencoderKLWan, WanT5EncoderModel,
                                WanTransformer3DModel_SelfForcing)
 from videox_fun.pipeline import WanSelfForcingPipeline
-from videox_fun.utils import (add_training_precision_args, convert_peft_lora_to_kohya_lora,
+from videox_fun.utils import (add_training_precision_args,
+                              save_checkpoint,
+                              compute_mse_loss,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_optimizer,
+                              filter_kwargs,
                               initialize_training_seed, LORAFSDPEMA, PauseAwareTqdm,
-                              save_videos_grid)
+                              save_videos_grid,
+                              register_checkpoint_hooks, register_ema_hooks, resume_from_checkpoint,
+                              save_peft_adapter)
 
 check_min_version("0.18.0.dev0")
 
@@ -102,46 +104,6 @@ def initialize_crossattn_cache_for_training(batch_size, text_len, num_layers, nu
         })
 
     return crossattn_cache
-
-
-def filter_kwargs(cls, kwargs):
-    import inspect
-    sig = inspect.signature(cls.__init__)
-    valid_params = set(sig.parameters.keys()) - {'self', 'cls'}
-    return {k: v for k, v in kwargs.items() if k in valid_params}
-
-
-def get_random_downsample_ratio(sample_size, image_ratio=[],
-                                all_choices=False, rng=None):
-    def _create_special_list(length):
-        if length == 1:
-            return [1.0]
-        if length >= 2:
-            first_element = 0.75
-            remaining_sum = 1.0 - first_element
-            other_elements_value = remaining_sum / (length - 1)
-            special_list = [first_element] + [other_elements_value] * (length - 1)
-            return special_list
-
-    if sample_size >= 1536:
-        number_list = [1, 1.25, 1.5, 2, 2.5, 3] + image_ratio
-    elif sample_size >= 1024:
-        number_list = [1, 1.25, 1.5, 2] + image_ratio
-    elif sample_size >= 768:
-        number_list = [1, 1.25, 1.5] + image_ratio
-    elif sample_size >= 512:
-        number_list = [1] + image_ratio
-    else:
-        number_list = [1]
-
-    if all_choices:
-        return number_list
-
-    number_list_prob = np.array(_create_special_list(len(number_list)))
-    if rng is None:
-        return np.random.choice(number_list, p = number_list_prob)
-    else:
-        return rng.choice(number_list, p = number_list_prob)
 
 
 def log_validation(transformer3d, args, config, accelerator, weight_dtype, global_step,
@@ -1026,21 +988,6 @@ def main():
         enable_bucket=args.enable_bucket,
     )
 
-    def get_length_to_frame_num(token_length):
-        if args.image_sample_size > args.video_sample_size:
-            sample_sizes = list(range(args.video_sample_size, args.image_sample_size + 1, 128))
-
-            if sample_sizes[-1] != args.image_sample_size:
-                sample_sizes.append(args.image_sample_size)
-        else:
-            sample_sizes = [args.image_sample_size]
-
-        length_to_frame_num = {
-            sample_size: min(token_length / sample_size / sample_size, args.video_sample_n_frames) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 1 for sample_size in sample_sizes
-        }
-
-        return length_to_frame_num
-
     aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
     batch_sampler_generator = torch.Generator().manual_seed(args.seed)
     batch_sampler = AspectRatioBatchImageVideoSampler(
@@ -1050,146 +997,53 @@ def main():
     )
 
     def collate_fn(examples):
-        # Get token length
-        target_token_length = args.video_sample_n_frames * args.token_sample_size * args.token_sample_size
-        length_to_frame_num = get_length_to_frame_num(target_token_length)
-
-        # Create new output
-        new_examples                 = {}
-        new_examples["target_token_length"] = target_token_length
-        new_examples["pixel_values"] = []
-        new_examples["text"]         = []
-
-        # Get downsample ratio in image and videos
-        pixel_value     = examples[0]["pixel_values"]
-        data_type       = examples[0]["data_type"]
-        f, h, w, c      = np.shape(pixel_value)
-        if data_type == 'image':
-            random_downsample_ratio = 1 if not args.random_hw_adapt else get_random_downsample_ratio(args.image_sample_size, image_ratio=[args.image_sample_size / args.video_sample_size], rng=rng)
-
-            aspect_ratio_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-            aspect_ratio_random_crop_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_RANDOM_CROP_512[key]] for key in ASPECT_RATIO_RANDOM_CROP_512.keys()}
-
-            batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-        else:
-            if args.random_hw_adapt:
-                if args.training_with_video_token_length:
-                    local_min_size = np.min(np.array([np.mean(np.array([np.shape(example["pixel_values"])[1], np.shape(example["pixel_values"])[2]])) for example in examples]))
-                    # The video will be resized to a lower resolution than its own.
-                    choice_list = [length for length in list(length_to_frame_num.keys()) if length < local_min_size * 1.25]
-                    if len(choice_list) == 0:
-                        choice_list = list(length_to_frame_num.keys())
-                    if rng is None:
-                        local_video_sample_size = np.random.choice(choice_list)
-                    else:
-                        local_video_sample_size = rng.choice(choice_list)
-                    batch_video_length = length_to_frame_num[local_video_sample_size]
-                    random_downsample_ratio = args.video_sample_size / local_video_sample_size
-                else:
-                    random_downsample_ratio = get_random_downsample_ratio(
-                            args.video_sample_size, rng=rng)
-                    batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-            else:
-                random_downsample_ratio = 1
-                batch_video_length = args.video_sample_n_frames + sample_n_frames_bucket_interval
-
-            aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-            aspect_ratio_random_crop_sample_size = {key : [x / 512 * args.video_sample_size / random_downsample_ratio for x in ASPECT_RATIO_RANDOM_CROP_512[key]] for key in ASPECT_RATIO_RANDOM_CROP_512.keys()}
-
-        if args.fix_sample_size is not None:
-            fix_sample_size = [int(x / 16) * 16 for x in args.fix_sample_size]
-        elif args.random_ratio_crop:
-            if rng is None:
-                random_sample_size = aspect_ratio_random_crop_sample_size[
-                    np.random.choice(list(aspect_ratio_random_crop_sample_size.keys()), p = ASPECT_RATIO_RANDOM_CROP_PROB)
-                ]
-            else:
-                random_sample_size = aspect_ratio_random_crop_sample_size[
-                    rng.choice(list(aspect_ratio_random_crop_sample_size.keys()), p = ASPECT_RATIO_RANDOM_CROP_PROB)
-                ]
-            random_sample_size = [int(x / 16) * 16 for x in random_sample_size]
-        else:
-            closest_size, closest_ratio = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
-            closest_size = [int(x / 16) * 16 for x in closest_size]
-
-        min_example_length = min(
-            [example["pixel_values"].shape[0] for example in examples]
+        closest_size, batch_video_length = get_video_sample_size(
+            examples,
+            args.video_sample_size,
+            args.video_sample_n_frames,
+            sample_n_frames_bucket_interval,
+            image_size=args.image_sample_size,
+            token_size=args.token_sample_size if args.training_with_video_token_length else None,
+            random_hw_adapt=args.random_hw_adapt,
+            fixed_size=args.fix_sample_size,
+            random_crop=args.random_ratio_crop,
+            crop_rng=rng,
+            rng=rng,
+            original_size_prob=0.75,
         )
-        batch_video_length = int(min(batch_video_length, min_example_length))
+        batch_video_length = get_video_sample_length(
+            examples, batch_video_length, sample_n_frames_bucket_interval
+        )
 
-        # Magvae needs the number of frames to be 4n + 1.
-        batch_video_length = (batch_video_length - 1) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 1
-
-        # KV cache training requires latent frames divisible by num_frame_per_block
         if args.use_kv_cache_training:
-            k = (batch_video_length - 1) // sample_n_frames_bucket_interval
-            if args.independent_first_frame:
-                # latent_frames - 1 = k must be divisible by num_frame_per_block
-                k = (k // args.num_frame_per_block) * args.num_frame_per_block
-            else:
-                # latent_frames = k + 1 must be divisible by num_frame_per_block
-                k = ((k + 1) // args.num_frame_per_block) * args.num_frame_per_block - 1
-            batch_video_length = k * sample_n_frames_bucket_interval + 1
+            frame_offset  = 0 if args.independent_first_frame else 1
+            latent_length = (batch_video_length - 1) // sample_n_frames_bucket_interval + frame_offset
+            num_blocks    = latent_length // args.num_frame_per_block
+            batch_video_length = max(
+                1, (num_blocks * args.num_frame_per_block - frame_offset) * sample_n_frames_bucket_interval + 1
+            )
 
-        if batch_video_length <= 0:
-            batch_video_length = 1
+        new_examples                        = {"pixel_values": []}
+        new_examples["text"]                = [example["text"] for example in examples]
+        new_examples["target_token_length"] = args.video_sample_n_frames * args.token_sample_size ** 2
 
         for example in examples:
-            if args.fix_sample_size is not None:
-                # To 0~1
-                pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                pixel_values = pixel_values / 255.
+            source_size = (
+                example["pixel_values"].shape[1:3]
+                if args.random_ratio_crop
+                else examples[0]["pixel_values"].shape[1:3]
+            )
+            transform = get_sample_transform(
+                closest_size,
+                source_size,
+                fixed=args.fix_sample_size is not None,
+                random_crop=args.random_ratio_crop,
+            )
 
-                # Get adapt hw for resize
-                fix_sample_size = list(map(lambda x: int(x), fix_sample_size))
-                transform = transforms.Compose([
-                    transforms.Resize(fix_sample_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                    transforms.CenterCrop(fix_sample_size),
-                    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                ])
-            elif args.random_ratio_crop:
-                # To 0~1
-                pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                pixel_values = pixel_values / 255.
+            pixel_values = transform(to_pixel_values(example["pixel_values"]))[:batch_video_length]
+            new_examples["pixel_values"].append(pixel_values)
 
-                # Get adapt hw for resize
-                b, c, h, w = pixel_values.size()
-                th, tw = random_sample_size
-                if th / tw > h / w:
-                    nh = int(th)
-                    nw = int(w / h * nh)
-                else:
-                    nw = int(tw)
-                    nh = int(h / w * nw)
-
-                transform = transforms.Compose([
-                    transforms.Resize([nh, nw]),
-                    transforms.CenterCrop([int(x) for x in random_sample_size]),
-                    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                ])
-            else:
-                # To 0~1
-                pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                pixel_values = pixel_values / 255.
-
-                # Get adapt hw for resize
-                closest_size = list(map(lambda x: int(x), closest_size))
-                if closest_size[0] / h > closest_size[1] / w:
-                    resize_size = closest_size[0], int(w * closest_size[0] / h)
-                else:
-                    resize_size = int(h * closest_size[1] / w), closest_size[1]
-
-                transform = transforms.Compose([
-                    transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                    transforms.CenterCrop(closest_size),
-                    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                ])
-
-            new_examples["pixel_values"].append(transform(pixel_values)[:batch_video_length])
-            new_examples["text"].append(example["text"])
-
-        # Limit the number of frames to the same
-        new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
+        new_examples["pixel_values"] = torch.stack(new_examples["pixel_values"])
 
         return new_examples
 
@@ -1237,91 +1091,53 @@ def main():
         partition_lora_params()
     lora_ema = LORAFSDPEMA(lora_params, args.ema_decay) if args.use_ema else None
 
-    # `accelerate` 0.16.0 will have better support for customized saving
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        def save_model_hook(models, weights, output_dir):
-            model = models[-1]
-            unwrapped_model = accelerator.unwrap_model(model)
-            if zero_stage == 3:
-                import deepspeed
-                with deepspeed.zero.GatheredParameters(trainable_params, modifier_rank=None):
-                    state_dict = {
-                        name: param.detach().cpu().clone()
-                        for name, param in unwrapped_model.named_parameters() if param.requires_grad
-                    } if accelerator.is_main_process else {}
-            else:
-                state_dict = accelerator.get_state_dict(model, unwrap=True)
-            lora_state = get_peft_model_state_dict(unwrapped_model, state_dict)
-            del state_dict
-            lora_state = {k: v.float() if v.is_floating_point() else v for k, v in lora_state.items()}
-            metadata = {"format": "pt", "peft_lora_alpha": str(args.network_alpha)}
-            if accelerator.is_main_process:
-                save_file(lora_state, os.path.join(output_dir, "lora_diffusion_pytorch_model.safetensors"), metadata=metadata)
-                kohya_state = convert_peft_lora_to_kohya_lora(lora_state, alpha=args.network_alpha)
-                save_file(kohya_state, os.path.join(output_dir, "lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors"),
-                          metadata={"format": "pt"})
-                del kohya_state
-            del lora_state
+    def export_adapter(model, output_dir, *, ema=False):
+        unwrapped_model = accelerator.unwrap_model(model)
+        if zero_stage == 3:
+            import deepspeed
 
-            if lora_ema is not None:
-                partition_lora_params()
-                backup = {name: param.detach().clone() for name, param in lora_params}
-                try:
-                    lora_ema.copy_to(lora_params)
-                    if zero_stage == 3:
-                        with deepspeed.zero.GatheredParameters(trainable_params, modifier_rank=None):
-                            ema_state_dict = {
-                                name: param.detach().cpu().clone()
-                                for name, param in unwrapped_model.named_parameters() if param.requires_grad
-                            } if accelerator.is_main_process else {}
-                    else:
-                        ema_state_dict = accelerator.get_state_dict(model, unwrap=True)
-                    ema_lora_state = get_peft_model_state_dict(unwrapped_model, ema_state_dict)
-                    del ema_state_dict
-                finally:
-                    partition_lora_params()
-                    for name, param in lora_params:
-                        param.detach().copy_(backup[name])
-                del backup
-                ema_lora_state = {k: v.float() if v.is_floating_point() else v for k, v in ema_lora_state.items()}
-                if accelerator.is_main_process:
-                    save_file(ema_lora_state, os.path.join(output_dir, "lora_diffusion_pytorch_model_ema.safetensors"),
-                              metadata=metadata)
-                    ema_kohya_state = convert_peft_lora_to_kohya_lora(ema_lora_state, alpha=args.network_alpha)
-                    save_file(ema_kohya_state,
-                              os.path.join(output_dir, "lora_diffusion_pytorch_model_ema_compatible_with_comfyui.safetensors"),
-                              metadata={"format": "pt"})
-                    del ema_kohya_state
-                del ema_lora_state
-                lora_ema.save_shards(output_dir, accelerator.process_index)
+            with deepspeed.zero.GatheredParameters(trainable_params, modifier_rank=None):
+                state = {
+                    name: param.detach().cpu().clone()
+                    for name, param in unwrapped_model.named_parameters() if param.requires_grad
+                } if accelerator.is_main_process else {}
+        else:
+            state = accelerator.get_state_dict(model, unwrap=True)
+        if accelerator.is_main_process:
+            adapter = get_peft_model_state_dict(unwrapped_model, state)
+            adapter = {k: v.float() if v.is_floating_point() else v for k, v in adapter.items()}
+            save_peft_adapter(output_dir, adapter, args.network_alpha, ema=ema)
 
-            if fsdp_stage == 0 and zero_stage != 3 and not args.use_deepspeed:
-                for _ in range(len(weights)):
-                    weights.pop()
-            if accelerator.is_main_process:
-                with open(os.path.join(output_dir, "training_progress.json"), "w", encoding="utf-8") as f:
-                    json.dump({"global_step": global_step, "epoch": checkpoint_epoch}, f)
-                with open(os.path.join(output_dir, "sampler_pos_start.json"), "w", encoding="utf-8") as f:
-                    json.dump([checkpoint_sampler_pos, checkpoint_epoch], f)
+    def save_adapters(models, weights, output_dir):
+        export_adapter(models[-1], output_dir)
+        if lora_ema is not None:
+            with lora_ema.average_parameters(lora_params, partition=partition_lora_params):
+                export_adapter(models[-1], output_dir, ema=True)
+        if fsdp_stage == 0 and zero_stage != 3 and not args.use_deepspeed:
+            weights.clear()
+        if accelerator.is_main_process:
+            progress = {"global_step": global_step, "epoch": checkpoint_epoch, "ema_ready": ema_ready}
+            with open(os.path.join(output_dir, "training_progress.json"), "w", encoding="utf-8") as f:
+                json.dump(progress, f)
+            with open(os.path.join(output_dir, "sampler_pos_start.json"), "w", encoding="utf-8") as f:
+                json.dump([checkpoint_sampler_pos, checkpoint_epoch], f)
 
-        def load_model_hook(models, input_dir):
-            if models and fsdp_stage == 0 and zero_stage != 3 and not args.use_deepspeed:
-                lora_path = os.path.join(input_dir, "lora_diffusion_pytorch_model.safetensors")
-                if not os.path.exists(lora_path):
-                    raise FileNotFoundError(f"Missing LoRA weights in {input_dir}.")
-                set_peft_model_state_dict(accelerator.unwrap_model(models.pop()), load_file(lora_path))
-            sampler_state_path = os.path.join(input_dir, "sampler_pos_start.json")
-            if os.path.exists(sampler_state_path):
-                with open(sampler_state_path, encoding="utf-8") as f:
-                    loaded_number, _ = json.load(f)
-                    batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                print(f"Load json from {sampler_state_path}. Get loaded_number = {loaded_number}.")
-            if lora_ema is not None and not lora_ema.load_shards(input_dir, accelerator.process_index):
-                raise FileNotFoundError(f"Missing LoRA EMA shard for rank {accelerator.process_index} in {input_dir}.")
+    resume_progress = {}
 
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    def load_adapters(models, input_dir):
+        if models and fsdp_stage == 0 and zero_stage != 3 and not args.use_deepspeed:
+            lora_path = os.path.join(input_dir, "lora_diffusion_pytorch_model.safetensors")
+            set_peft_model_state_dict(accelerator.unwrap_model(models.pop()), load_file(lora_path))
+        progress_path = os.path.join(input_dir, "training_progress.json")
+        if os.path.isfile(progress_path):
+            with open(progress_path, encoding="utf-8") as f:
+                resume_progress.update(json.load(f))
+
+    register_checkpoint_hooks(
+        accelerator, args, sampler=batch_sampler.sampler,
+        save_model_fn=save_adapters, load_model_fn=load_adapters,
+    )
+    register_ema_hooks(accelerator, lora_ema)
 
     if fsdp_stage != 0 or zero_stage != 0:
         from functools import partial
@@ -1370,45 +1186,8 @@ def main():
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    global_step = 0
-    first_epoch = 0
-
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-
-            sampler_state_path = os.path.join(os.path.join(args.output_dir, path), "sampler_pos_start.json")
-            if os.path.exists(sampler_state_path):
-                with open(sampler_state_path, encoding="utf-8") as file:
-                    _, first_epoch = json.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            print(f"Load json from {sampler_state_path}. Get first_epoch = {first_epoch}.")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(os.path.join(args.output_dir, path))
-    else:
-        initial_global_step = 0
+    global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
+    initial_global_step = global_step
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
@@ -1418,7 +1197,10 @@ def main():
         disable=not accelerator.is_local_main_process,
     )
 
-    ema_ready = lora_ema is not None and global_step >= args.ema_start_step
+    # Older checkpoints at exactly ema_start_step were saved before the first teacher update.
+    ema_ready = lora_ema is not None and resume_progress.get(
+        "ema_ready", args.ema_start_step <= 0 or global_step > args.ema_start_step,
+    )
     checkpoint_epoch = first_epoch
     checkpoint_sampler_pos = batch_sampler.sampler._pos_start
 
@@ -1483,7 +1265,7 @@ def main():
                     transformer3d.set_gradient_accumulation_boundary(accelerator.sync_gradients)
                 if lora_ema is not None and not ema_ready and global_step >= args.ema_start_step:
                     partition_lora_params()
-                    lora_ema = LORAFSDPEMA(lora_params, args.ema_decay)
+                    lora_ema.reinit_from(lora_params)
                     ema_ready = True
                 active_ema = lora_ema if ema_ready else None
 
@@ -1812,7 +1594,7 @@ def main():
                             if need_loss:
                                 prediction = student_flow if args.opsd_loss_type == "flow" else student_x0
                                 target = teacher_flow if args.opsd_loss_type == "flow" else teacher_x0
-                                step_loss = F.mse_loss(prediction.float(), target.detach().float())
+                                step_loss = compute_mse_loss(prediction, target.detach())
                                 if args.opsd_backward_per_chunk:
                                     if deepspeed_plugin is not None:
                                         transformer3d.backward(step_loss / float(total_loss_terms))
@@ -1954,14 +1736,13 @@ def main():
                         gc.collect()
                         torch.cuda.empty_cache()
                         torch.cuda.ipc_collect()
-                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         # Keep the checkpoint out of the progress bar rate: a minute-long save would
                         # otherwise land in the next step's interval and be shown as a slow step. The
                         # save also stages the whole state in host RAM (safetensors materializes every
                         # tensor as bytes) and leaves the freed blocks in the allocator caches, so the
                         # cache flushes run inside the same window.
                         with progress_bar.paused():
-                            accelerator.save_state(save_path)
+                            save_path = save_checkpoint(accelerator, args, global_step)
                             gc.collect()
                             torch.cuda.empty_cache()
                             torch.cuda.ipc_collect()
@@ -2000,8 +1781,7 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        accelerator.save_state(save_path)
+        save_path = save_checkpoint(accelerator, args, global_step)
         logger.info(f"Saved state to {save_path}")
 
     accelerator.end_training()

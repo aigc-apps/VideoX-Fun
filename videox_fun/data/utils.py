@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 from einops import rearrange
 from packaging import version as pver
 from PIL import Image
@@ -91,6 +92,119 @@ def get_video_sample_rng(seed, epoch, dataset_length, idx):
     return random.Random(int(seed) + epoch * dataset_length + int(idx))
 
 
+def get_random_downsample_ratio(
+    sample_size, image_ratio=(), all_choices=False, rng=None, *, original_size_prob=0.9, min_sample_size=None,
+):
+    """Sample a downsampling factor or return the candidate factors without drawing."""
+    if min_sample_size is not None:
+        # High-resolution image training uses finer steps and a minimum output size.
+        ratios = [1.0, 1.1, 1.2, 1.25, 1.33, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0]
+        max_ratio = sample_size / min_sample_size
+        choices = sorted(r for r in set(ratios).union(image_ratio) if 1.0 <= r <= max_ratio) or [1.0]
+    else:
+        choices = [1]
+        if sample_size >= 768:
+            choices.extend([1.25, 1.5])
+        if sample_size >= 1024:
+            choices.append(2)
+        if sample_size >= 1536:
+            choices.extend([2.5, 3])
+        if sample_size >= 512:
+            # Preserve order and duplicate factors, which affect sampling probabilities.
+            choices.extend(image_ratio)
+
+    if all_choices:
+        return choices
+
+    probabilities = [1.0]
+    if len(choices) > 1:
+        remaining = len(choices) - 1
+        probabilities = [original_size_prob] + [(1.0 - original_size_prob) / remaining] * remaining
+    # Draw even for a single choice to keep the training RNG sequence unchanged.
+    rng = np.random if rng is None else rng
+    return rng.choice(choices, p=np.array(probabilities))
+
+
+def get_length_to_frame_num(
+    token_length, min_sample_size, max_sample_size, max_frames, frame_interval, *, frame_start=0, frame_offset=1,
+):
+    """Map resolution buckets to frame counts under a token budget.
+
+    Subtract frame_start before rounding down to the temporal stride, then add
+    frame_offset. The final resolution is included even between bucket sizes.
+    """
+    sample_sizes = list(range(min_sample_size, max_sample_size, 128))
+    sample_sizes.append(max_sample_size)
+    length_to_frame_num = {}
+    for size in sample_sizes:
+        frames = min(token_length / size / size, max_frames)
+        length_to_frame_num[size] = (frames - frame_start) // frame_interval * frame_interval + frame_offset
+    return length_to_frame_num
+
+
+def tile_batch(batch, token_budget):
+    """Repeat complete samples in place when a clip uses a fraction of the pixel budget."""
+    batch_size, frames, _, height, width = batch["pixel_values"].shape
+    tokens = frames * height * width
+    repeats = 4 if tokens <= token_budget // 16 else 2 if tokens <= token_budget // 4 else 1
+    if repeats == 1:
+        return
+
+    for key, value in batch.items():
+        if torch.is_tensor(value) and value.ndim and value.size(0) == batch_size:
+            batch[key] = value.repeat((repeats,) + (1,) * (value.ndim - 1))
+        elif isinstance(value, (list, tuple)) and len(value) == batch_size:
+            batch[key] = value * repeats
+
+
+def crop_video_batch(
+    batch, max_frames, frame_interval, *, random_frame_crop=False, token_sample_size=None,
+    rng=None, index_rng=None, frame_offset=1, patch_size_t=None, token_length=None,
+):
+    """Crop aligned pixel frames in place and return the sampled token budget.
+
+    Pass token_sample_size to sample a budget or token_length to reuse an existing one.
+    Use the same index_rng seed on all ranks when sampling a shared budget.
+    """
+    if not random_frame_crop and token_sample_size is None and token_length is None:
+        return None
+
+    _, frames, _, height, width = batch["pixel_values"].shape
+    frames = min(frames, max_frames)
+    if random_frame_crop:
+        choices = list(range(frame_interval + frame_offset, max_frames + 1, frame_interval))
+        if choices:
+            # Keep the longest clip 90% of the time. Split the rest evenly among shorter clips.
+            probs = [1.0]
+            if len(choices) > 1:
+                shorter = len(choices) - 1
+                probs = [(1.0 - 0.9) / shorter] * shorter + [0.9]
+            rng = np.random if rng is None else rng
+            frames = min(frames, rng.choice(choices, p=probs))
+
+    if token_length is None and token_sample_size is not None:
+        max_size = max(256, token_sample_size)
+        sizes = list(range(256, max_size, 128)) + [max_size]
+        index_rng = np.random if index_rng is None else index_rng
+        token_length = index_rng.choice([size ** 2 * max_frames for size in sizes])
+    if token_length is not None:
+        frames = min(frames, token_length // (height * width))
+
+    # Slice pixels, not latent steps. S2V prepends its own reference frame.
+    steps = (int(frames) - frame_offset) // frame_interval
+    if patch_size_t:
+        steps -= (steps + 1) % patch_size_t
+    min_frames = 1 if frame_offset else frame_interval
+    frames = max(min_frames, steps * frame_interval + frame_offset)
+    for key in (
+        "pixel_values", "mask_pixel_values", "mask", "control_pixel_values",
+        "control_camera_values", "face_pixel_values", "background_pixel_values",
+    ):
+        if torch.is_tensor(batch.get(key)) and batch[key].ndim >= 2:
+            batch[key] = batch[key][:, :frames]
+    return token_length
+
+
 def sample_clip_start(video_length, clip_length, drop_start=0.0, random_start=True, rng=None):
     """Pick the first frame index of a contiguous clip.
 
@@ -110,6 +224,19 @@ def sample_clip_start(video_length, clip_length, drop_start=0.0, random_start=Tr
     if random_start and last_valid_start > start_idx:
         start_idx = (random if rng is None else rng).randint(start_idx, last_valid_start)
     return start_idx
+
+
+def resize_mask(mask, latent, process_first_frame_only=True):
+    """Resize a video mask to latent dimensions, optionally preserving the first frame separately."""
+    frames, height, width = latent.shape[2:]
+    if not process_first_frame_only:
+        return F.interpolate(mask, size=(frames, height, width), mode="trilinear", align_corners=False)
+
+    first = F.interpolate(mask[:, :, :1], size=(1, height, width), mode="trilinear", align_corners=False)
+    if frames == 1:
+        return first
+    rest = F.interpolate(mask[:, :, 1:], size=(frames - 1, height, width), mode="trilinear", align_corners=False)
+    return torch.cat([first, rest], dim=2)
 
 
 def get_random_mask(shape, image_start_only=False):

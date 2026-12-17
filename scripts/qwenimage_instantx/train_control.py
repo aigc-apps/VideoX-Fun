@@ -19,16 +19,13 @@ import gc
 import logging
 import math
 import os
-import pickle
 import random
-import shutil
 import sys
 
 import accelerate
 import diffusers
 import numpy as np
 import torch
-import torch.nn.functional as F
 import torch.utils.checkpoint
 import transformers
 from accelerate import Accelerator
@@ -42,11 +39,9 @@ from diffusers.training_utils import (compute_density_for_timestep_sampling,
 from diffusers.utils import check_min_version, deprecate, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
 from einops import rearrange
-from packaging import version
 from PIL import Image
 from torch.utils.data import RandomSampler
 from torch.utils.tensorboard import SummaryWriter
-from torchvision import transforms
 from transformers.utils import ContextManagers
 
 import datasets
@@ -56,11 +51,12 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
-                             ASPECT_RATIO_RANDOM_CROP_PROB,
+from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoControlDataset, ImageVideoSampler,
-                             RandomSampler, get_closest_ratio, get_random_mask)
+                             RandomSampler, get_sample_transform,
+                             get_image_sample_size, get_random_mask,
+                             get_reference_frame_index, to_pixel_values)
 from videox_fun.models import (AutoencoderKLQwenImage,
                                Qwen2_5_VLForConditionalGeneration,
                                Qwen2Tokenizer,
@@ -68,38 +64,22 @@ from videox_fun.models import (AutoencoderKLQwenImage,
                                QwenImageTransformer2DModel)
 from videox_fun.pipeline import QwenImageControlNetPipeline
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup, register_checkpoint_hooks,
+                              resume_from_checkpoint, save_checkpoint,
+                              compute_flow_matching_loss,
                               DiscreteSampling, PauseAwareTqdm,
                               build_trainable_optimizer_groups,
                               calculate_dimensions,
+                              clip_gradients,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_optimizer,
                               get_image_latent, get_image_to_video_latent,
                               initialize_training_seed,
                               parse_trainable_module_learning_rates,
-                              save_videos_grid)
+                              save_sanity_check)
 
 if is_wandb_available():
     pass
-
-def filter_kwargs(cls, kwargs):
-    import inspect
-    sig = inspect.signature(cls.__init__)
-    valid_params = set(sig.parameters.keys()) - {'self', 'cls'}
-    filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-    return filtered_kwargs
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
-
-def generate_timestep_with_lognorm(low, high, shape, device="cpu", generator=None):
-    u = torch.normal(mean=0.0, std=1.0, size=shape, device=device, generator=generator)
-    t = 1 / (1 + torch.exp(-u)) * (high - low) + low
-    return torch.clip(t.to(torch.int32), low, high - 1)
 
 def _pack_latents(latents, batch_size, num_channels_latents, height, width, num_frame=None):
     if num_frame is None:
@@ -136,6 +116,24 @@ def calculate_shift(
 check_min_version("0.18.0.dev0")
 
 logger = get_logger(__name__, log_level="INFO")
+
+
+@torch.no_grad()
+def encode_prompt(prompt, tokenizer, text_encoder, max_length, template, drop_idx, device, dtype):
+    texts = [template.format(text) for text in prompt]
+    inputs = tokenizer(
+        texts, max_length=max_length + drop_idx, padding=True, truncation=True, return_tensors="pt",
+    ).to(device)
+    hidden_states = text_encoder(
+        input_ids=inputs.input_ids, attention_mask=inputs.attention_mask, output_hidden_states=True,
+    ).hidden_states[-1]
+    hidden_states = _extract_masked_hidden(hidden_states, inputs.attention_mask)
+    captions = [state[drop_idx:] for state in hidden_states]
+    masks = [state.new_ones(len(state), dtype=torch.long) for state in captions]
+    prompt_embeds = torch.nn.utils.rnn.pad_sequence(captions, batch_first=True).to(dtype=dtype)
+    attention_mask = torch.nn.utils.rnn.pad_sequence(masks, batch_first=True)
+    return prompt_embeds, attention_mask
+
 
 def log_validation(vae, text_encoder, tokenizer, transformer3d, cn_transformer, args, accelerator, weight_dtype, global_step):
     try:
@@ -881,64 +879,6 @@ def main():
                 param.requires_grad = True
                 break
 
-    # `accelerate` 0.16.0 will have better support for customized saving
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-
-                    safetensor_save_path = os.path.join(output_dir, f"diffusion_pytorch_model.safetensors")
-                    accelerate_state_dict = {k: v.to(dtype=weight_dtype) for k, v in accelerate_state_dict.items()}
-                    save_file(accelerate_state_dict, safetensor_save_path, metadata={"format": "pt"})
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-        else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                if accelerator.is_main_process:
-                    models[0].save_pretrained(os.path.join(output_dir, "transformer"))
-                    if not args.use_deepspeed:
-                        weights.pop()
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                for i in range(len(models)):
-                    # pop models so that they are not loaded again
-                    model = models.pop()
-
-                    # load diffusers style into model
-                    load_model = QwenImageTransformer2DModel.from_pretrained(
-                        input_dir, subfolder="transformer",
-                        low_cpu_mem_usage=True,
-                    )
-                    model.register_to_config(**load_model.config)
-
-                    model.load_state_dict(load_model.state_dict())
-                    del load_model
-
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
 
     if args.gradient_checkpointing:
         transformer3d.enable_gradient_checkpointing()
@@ -997,223 +937,80 @@ def main():
         )
 
         def collate_fn(examples):
-            def get_random_downsample_ratio(sample_size, image_ratio=[],
-                                            all_choices=False, rng=None):
-                def _create_special_list(length):
-                    if length == 1:
-                        return [1.0]
-                    first_element = 0.90
-                    remaining_sum = 1.0 - first_element
-                    other_elements_value = remaining_sum / (length - 1)
-                    return [first_element] + [other_elements_value] * (length - 1)
+            closest_size = get_image_sample_size(
+                examples,
+                args.image_sample_size,
+                random_hw_adapt=args.random_hw_adapt,
+                fixed_size=args.fix_sample_size,
+                random_crop=args.random_ratio_crop,
+                rng=rng,
+                min_sample_size=1024,
+            )
 
-                MIN_TARGET = 1024
-
-                if sample_size < MIN_TARGET:
-                    number_list = [1.0]
-                else:
-                    max_allowed_ratio = sample_size / MIN_TARGET  
-                    base_ratios = [
-                        1.0,
-                        1.1, 1.2, 1.25, 1.33, 1.5,
-                        1.75, 2.0, 2.25, 2.5, 2.75,
-                        3.0, 3.5, 4.0, 5.0, 6.0, 8.0
-                    ]
-                    candidate_ratios = set(base_ratios + list(image_ratio))
-                    number_list = sorted([r for r in candidate_ratios if 1.0 <= r <= max_allowed_ratio])
-
-                    if not number_list:
-                        number_list = [1.0]
-
-                if all_choices:
-                    return number_list
-
-                probs = np.array(_create_special_list(len(number_list)))
-                if rng is None:
-                    return np.random.choice(number_list, p=probs)
-                else:
-                    return rng.choice(number_list, p=probs)
-
-            # Create new output
-            new_examples                 = {}
-            new_examples["pixel_values"] = []
-            new_examples["text"]         = []
-
-            # Used in Control Mode
-            new_examples["control_pixel_values"] = []
-            # Used in Control Ref Mode
-            new_examples["ref_pixel_values"] = []
-            new_examples["clip_pixel_values"] = []
-            new_examples["clip_idx"] = []
-                
-            # Used in Inpaint mode 
-            new_examples["mask_pixel_values"] = []
-            new_examples["mask"] = []
-            
-            new_examples["subject_images"] = []
-            new_examples["subject_flags"] = []
-
-            # Get downsample ratio in image 
-            pixel_value     = examples[0]["pixel_values"]
-            data_type       = examples[0]["data_type"]
-            f, h, w, c      = np.shape(pixel_value)
-
-            random_downsample_ratio = 1 if not args.random_hw_adapt else get_random_downsample_ratio(args.image_sample_size)
-
-            aspect_ratio_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-            aspect_ratio_random_crop_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_RANDOM_CROP_512[key]] for key in ASPECT_RATIO_RANDOM_CROP_512.keys()}
-            
-            if args.fix_sample_size is not None:
-                fix_sample_size = [int(x / 16) * 16 for x in args.fix_sample_size]
-            elif args.random_ratio_crop:
-                if rng is None:
-                    random_sample_size = aspect_ratio_random_crop_sample_size[
-                        np.random.choice(list(aspect_ratio_random_crop_sample_size.keys()), p = ASPECT_RATIO_RANDOM_CROP_PROB)
-                    ]
-                else:
-                    random_sample_size = aspect_ratio_random_crop_sample_size[
-                        rng.choice(list(aspect_ratio_random_crop_sample_size.keys()), p = ASPECT_RATIO_RANDOM_CROP_PROB)
-                    ]
-                random_sample_size = [int(x / 16) * 16 for x in random_sample_size]
-            else:
-                closest_size, closest_ratio = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
-                closest_size = [int(x / 16) * 16 for x in closest_size]
+            new_examples = {
+                "pixel_values": [],
+                "control_pixel_values": [],
+                "ref_pixel_values": [],
+                "clip_pixel_values": [],
+                "mask": [],
+                "subject_images": [],
+                "subject_flags": [],
+                "clip_idx": [],
+            }
+            new_examples["text"] = [example["text"] for example in examples]
 
             for example in examples:
-                # To 0~1
-                pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                pixel_values = pixel_values / 255.
+                source_size = example["pixel_values"].shape[1:3]
+                transform = get_sample_transform(
+                    closest_size,
+                    source_size,
+                    fixed=args.fix_sample_size is not None,
+                    random_crop=args.random_ratio_crop,
+                )
 
-                def _create_special_list(length):
-                    if length == 1:
-                        return [1.0]
-                    if length >= 2:
-                        first_element = 0.001
-                        remaining_sum = 1.0 - first_element
-                        other_elements_value = remaining_sum / (length - 1)
-                        special_list = [first_element] + [other_elements_value] * (length - 1)
-                        return special_list
-                number_list_prob = np.array(_create_special_list(len(pixel_values)))
-                clip_index = np.random.choice(list(range(len(pixel_values))), p = number_list_prob)
+                pixel_values = to_pixel_values(example["pixel_values"])
+
+                clip_index = get_reference_frame_index(len(pixel_values), False, first_probability=0.001)
                 new_examples["clip_idx"].append(clip_index)
+                clip_pixel_values = pixel_values[clip_index].permute(1, 2, 0).contiguous() * 255
+                ref_image = Image.fromarray(np.uint8(clip_pixel_values))
+                new_examples["ref_pixel_values"].append((to_pixel_values(np.array(ref_image)[None]) - 0.5) / 0.5)
 
-                ref_pixel_values = pixel_values[clip_index].permute(1, 2, 0).contiguous()
-                ref_pixel_values = Image.fromarray(np.uint8(ref_pixel_values * 255))
-                ref_pixel_values = (torch.tensor(np.array(ref_pixel_values)).unsqueeze(0).permute(0, 3, 1, 2).contiguous() / 255 - 0.5) / 0.5
-                new_examples["ref_pixel_values"].append(ref_pixel_values)
+                subject_images = torch.zeros(4, *pixel_values.shape[1:])
+                num_subjects   = len(example["subject_image"])
+                if num_subjects:
+                    subject_images[:num_subjects] = torch.from_numpy(example["subject_image"]).permute(0, 3, 1, 2)
 
-                clip_pixel_values = pixel_values[clip_index].permute(1, 2, 0).contiguous()
-                clip_pixel_values = clip_pixel_values * 255
+                pixel_values         = transform(pixel_values)
+                control_pixel_values = transform(to_pixel_values(example["control_pixel_values"]))
+
+                middle = len(pixel_values) // 2
+                pixel_values         = pixel_values[middle : middle + 1]
+                control_pixel_values = control_pixel_values[middle : middle + 1]
+
                 new_examples["clip_pixel_values"].append(clip_pixel_values)
+                new_examples["pixel_values"].append(pixel_values)
+                new_examples["control_pixel_values"].append(control_pixel_values)
+                new_examples["mask"].append(get_random_mask(pixel_values.size()))
+                new_examples["subject_images"].append(transform(subject_images / 255.0))
+                new_examples["subject_flags"].append(torch.arange(4).lt(num_subjects).long())
 
-                control_pixel_values = torch.from_numpy(example["control_pixel_values"]).permute(0, 3, 1, 2).contiguous()
-                control_pixel_values = control_pixel_values / 255.
+            new_examples["pixel_values"]         = torch.stack(new_examples["pixel_values"])
+            new_examples["control_pixel_values"] = torch.stack(new_examples["control_pixel_values"])
+            new_examples["ref_pixel_values"]     = torch.stack(new_examples["ref_pixel_values"])
+            new_examples["clip_pixel_values"]    = torch.stack(new_examples["clip_pixel_values"])
+            new_examples["mask"]                 = torch.stack(new_examples["mask"])
+            new_examples["subject_images"]       = torch.stack(new_examples["subject_images"])
+            new_examples["subject_flags"]        = torch.stack(new_examples["subject_flags"])
+            new_examples["clip_idx"]             = torch.tensor(new_examples["clip_idx"])
+            new_examples["mask_pixel_values"]    = new_examples["pixel_values"] * (1 - new_examples["mask"])
 
-                _, channel, h, w = pixel_values.size()
-                new_subject_image = torch.zeros(4, channel, h, w)
-                num_subject = len(example["subject_image"])
-                if num_subject != 0:
-                    subject_image = torch.from_numpy(example["subject_image"]).permute(0, 3, 1, 2).contiguous()
-                    new_subject_image[:num_subject] = subject_image
-                subject_image = new_subject_image / 255.
-                subject_flag  = torch.from_numpy(np.array([1] * num_subject + [0] * (4 - num_subject)))
-
-                if args.fix_sample_size is not None:
-                    # Get adapt hw for resize
-                    fix_sample_size = list(map(lambda x: int(x), fix_sample_size))
-                    transform = transforms.Compose([
-                        transforms.Resize(fix_sample_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                        transforms.CenterCrop(fix_sample_size),
-                        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                    ])
-                elif args.random_ratio_crop:
-                    # Get adapt hw for resize
-                    b, c, h, w = pixel_values.size()
-                    th, tw = random_sample_size
-                    if th / tw > h / w:
-                        nh = int(th)
-                        nw = int(w / h * nh)
-                    else:
-                        nw = int(tw)
-                        nh = int(h / w * nw)
-                    
-                    transform = transforms.Compose([
-                        transforms.Resize([nh, nw]),
-                        transforms.CenterCrop([int(x) for x in random_sample_size]),
-                        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                    ])
-                else:
-                    # Get adapt hw for resize
-                    closest_size = list(map(lambda x: int(x), closest_size))
-                    if closest_size[0] / h > closest_size[1] / w:
-                        resize_size = closest_size[0], int(w * closest_size[0] / h)
-                    else:
-                        resize_size = int(h * closest_size[1] / w), closest_size[1]
-                    
-                    transform = transforms.Compose([
-                        transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),  # Image.BICUBIC
-                        transforms.CenterCrop(closest_size),
-                        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                    ])
-                
-                length = int(len(pixel_values) // 2)
-                new_examples["pixel_values"].append(transform(pixel_values)[length:length + 1])
-                new_examples["control_pixel_values"].append(transform(control_pixel_values)[length:length + 1])
-            
-                new_examples["text"].append(example["text"])
-    
-                mask = get_random_mask(new_examples["pixel_values"][-1].size())
-                mask_pixel_values = new_examples["pixel_values"][-1] * (1 - mask) 
-
-                # Wan 2.1 use 0 for masked pixels
-                # + torch.ones_like(new_examples["pixel_values"][-1]) * -1 * mask
-                new_examples["mask_pixel_values"].append(mask_pixel_values[:1])
-                new_examples["mask"].append(mask[:1])
-
-                new_examples["subject_images"].append(transform(subject_image))
-                new_examples["subject_flags"].append(subject_flag)
-
-            # Limit the number of frames to the same
-            new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
-            new_examples["control_pixel_values"] = torch.stack([example for example in new_examples["control_pixel_values"]])
-            new_examples["ref_pixel_values"] = torch.stack([example for example in new_examples["ref_pixel_values"]])
-            new_examples["clip_pixel_values"] = torch.stack([example for example in new_examples["clip_pixel_values"]])
-            new_examples["clip_idx"] = torch.tensor(new_examples["clip_idx"])
-            new_examples["mask_pixel_values"] = torch.stack([example for example in new_examples["mask_pixel_values"]])
-            new_examples["mask"] = torch.stack([example for example in new_examples["mask"]])
-            new_examples["subject_images"] = torch.stack([example for example in new_examples["subject_images"]])
-            new_examples["subject_flags"] = torch.stack([example for example in new_examples["subject_flags"]])
-
-            # Encode prompts when enable_text_encoder_in_dataloader=True
             if args.enable_text_encoder_in_dataloader:
-                template = args.prompt_template_encode
-                drop_idx = args.prompt_template_encode_start_idx
-
-                txt = [template.format(e) for e in batch['text']]
-                txt_tokens = tokenizer(
-                    txt, max_length=args.tokenizer_max_length + drop_idx, padding=True, truncation=True, return_tensors="pt"
-                ).to(accelerator.device)
-                encoder_hidden_states = text_encoder(
-                    input_ids=txt_tokens.input_ids,
-                    attention_mask=txt_tokens.attention_mask,
-                    output_hidden_states=True,
+                new_examples["encoder_hidden_states"], new_examples["encoder_attention_mask"] = encode_prompt(
+                    new_examples["text"], tokenizer, text_encoder, args.tokenizer_max_length,
+                    args.prompt_template_encode, args.prompt_template_encode_start_idx,
+                    "cpu", weight_dtype,
                 )
-                hidden_states = encoder_hidden_states.hidden_states[-1]
-                split_hidden_states = _extract_masked_hidden(hidden_states, txt_tokens.attention_mask)
-                split_hidden_states = [e[drop_idx:] for e in split_hidden_states]
-                attn_mask_list = [torch.ones(e.size(0), dtype=torch.long, device=e.device) for e in split_hidden_states]
-                max_seq_len = max([e.size(0) for e in split_hidden_states])
-                prompt_embeds = torch.stack(
-                    [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in split_hidden_states]
-                )
-                encoder_attention_mask = torch.stack(
-                    [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attn_mask_list]
-                )
-
-                prompt_embeds = prompt_embeds.to(dtype=latents.dtype, device=accelerator.device)
-
-                new_examples['encoder_attention_mask'] = encoder_attention_mask
-                new_examples['encoder_hidden_states'] = prompt_embeds
 
             return new_examples
         
@@ -1303,49 +1100,17 @@ def main():
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    global_step = 0
-    first_epoch = 0
 
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
-        else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
-
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
-
-            initial_global_step = global_step
-
-            pkl_path = os.path.join(os.path.join(args.output_dir, path), "sampler_pos_start.pkl")
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            print(f"Load pkl from {pkl_path}. Get first_epoch = {first_epoch}.")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(os.path.join(args.output_dir, path))
-    else:
-        initial_global_step = 0
+    register_checkpoint_hooks(
+        accelerator, args, sampler=batch_sampler.sampler, get_epoch=lambda: epoch,
+        sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
+        model_cls=QwenImageTransformer2DModel,
+    )
+    global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
-        initial=initial_global_step,
+        initial=global_step,
         desc="Steps",
         # Only show the progress bar once on each machine.
         disable=not accelerator.is_local_main_process,
@@ -1361,23 +1126,18 @@ def main():
 
     idx_sampling = DiscreteSampling(args.train_sampling_steps, uniform_sampling=args.uniform_sampling)
 
+    epoch = first_epoch
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         batch_sampler.sampler.generator = torch.Generator().manual_seed(args.seed + epoch)
         for step, batch in enumerate(train_dataloader):
             # Data batch sanity check
-            if epoch == first_epoch and step < 1:
-                pixel_values, texts = batch['pixel_values'].cpu(), batch['text']
-                control_pixel_values = batch["control_pixel_values"].cpu()
-                pixel_values = rearrange(pixel_values, "b f c h w -> b c f h w")
-                control_pixel_values = rearrange(control_pixel_values, "b f c h w -> b c f h w")
-                os.makedirs(os.path.join(args.output_dir, "sanity_check"), exist_ok=True)
-                for idx, (pixel_value, control_pixel_value, text) in enumerate(zip(pixel_values, control_pixel_values, texts)):
-                    pixel_value = pixel_value[None, ...]
-                    control_pixel_value = control_pixel_value[None, ...]
-                    gif_name = '-'.join(text.replace('/', '').split()[:10]) if not text == '' else f'{global_step}-{idx}'
-                    save_videos_grid(pixel_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}.gif", rescale=True)
-                    save_videos_grid(control_pixel_value, f"{args.output_dir}/sanity_check/{gif_name[:10]}_control.gif", rescale=True)
+            if accelerator.is_main_process and epoch == first_epoch and step < 1:
+                save_sanity_check(
+                    batch, args.output_dir, global_step,
+                    extension="gif",
+                    extra_keys=("control_pixel_values",),
+                )
     
             with accelerator.accumulate(cn_transformer):
                 # Convert images to latent space
@@ -1424,35 +1184,14 @@ def main():
                         text_encoder.to(accelerator.device)
 
                 if args.enable_text_encoder_in_dataloader:
-                    prompt_embeds = batch['encoder_hidden_states'].to(device=latents.device)
-                    encoder_attention_mask = batch['encoder_attention_mask']
+                    prompt_embeds = batch["encoder_hidden_states"].to(device=latents.device, dtype=latents.dtype)
+                    encoder_attention_mask = batch["encoder_attention_mask"].to(latents.device)
                 else:
-                    with torch.no_grad():
-                        template = args.prompt_template_encode
-                        drop_idx = args.prompt_template_encode_start_idx
-
-                        txt = [template.format(e) for e in batch['text']]
-                        txt_tokens = tokenizer(
-                            txt, max_length=args.tokenizer_max_length + drop_idx, padding=True, truncation=True, return_tensors="pt"
-                        ).to(accelerator.device)
-                        encoder_hidden_states = text_encoder(
-                            input_ids=txt_tokens.input_ids,
-                            attention_mask=txt_tokens.attention_mask,
-                            output_hidden_states=True,
-                        )
-                        hidden_states = encoder_hidden_states.hidden_states[-1]
-                        split_hidden_states = _extract_masked_hidden(hidden_states, txt_tokens.attention_mask)
-                        split_hidden_states = [e[drop_idx:] for e in split_hidden_states]
-                        attn_mask_list = [torch.ones(e.size(0), dtype=torch.long, device=e.device) for e in split_hidden_states]
-                        max_seq_len = max([e.size(0) for e in split_hidden_states])
-                        prompt_embeds = torch.stack(
-                            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in split_hidden_states]
-                        )
-                        encoder_attention_mask = torch.stack(
-                            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attn_mask_list]
-                        )
-
-                        prompt_embeds = prompt_embeds.to(dtype=latents.dtype, device=accelerator.device)
+                    prompt_embeds, encoder_attention_mask = encode_prompt(
+                        batch["text"], tokenizer, text_encoder, args.tokenizer_max_length,
+                        args.prompt_template_encode, args.prompt_template_encode_start_idx,
+                        accelerator.device, latents.dtype,
+                    )
 
                 if args.low_vram and not args.enable_text_encoder_in_dataloader:
                     text_encoder.to('cpu')
@@ -1474,7 +1213,6 @@ def main():
                     indices = (u * noise_scheduler.config.num_train_timesteps).long()
                 else:
                     # Sample a random timestep for each image
-                    # timesteps = generate_timestep_with_lognorm(0, args.train_sampling_steps, (bsz,), device=latents.device, generator=torch_rng)
                     # timesteps = torch.randint(0, args.train_sampling_steps, (bsz,), device=latents.device, generator=torch_rng)
                     indices = idx_sampling(bsz, generator=torch_rng, device=latents.device)
                     indices = indices.long().cpu()
@@ -1537,21 +1275,8 @@ def main():
                         return_dict=False,
                     )
 
-                def custom_mse_loss(noise_pred, target, weighting=None, threshold=50):
-                    noise_pred = noise_pred.float()
-                    target = target.float()
-                    diff = noise_pred - target
-                    mse_loss = F.mse_loss(noise_pred, target, reduction='none')
-                    mask = (diff.abs() <= threshold).float()
-                    masked_loss = mse_loss * mask
-                    if weighting is not None:
-                        masked_loss = masked_loss * weighting
-                    final_loss = masked_loss.mean()
-                    return final_loss
-                
                 weighting = compute_loss_weighting_for_sd3(weighting_scheme=args.weighting_scheme, sigmas=sigmas)
-                loss = custom_mse_loss(noise_pred.float(), target.float(), weighting.float())
-                loss = loss.mean()
+                loss = compute_flow_matching_loss(noise_pred, target, weighting)
 
                 # Gather the losses across all processes for logging (if we use distributed training).
                 avg_loss = accelerator.gather(loss.repeat(args.train_batch_size)).mean()
@@ -1560,27 +1285,15 @@ def main():
                 # Backpropagate
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    if not args.use_deepspeed and not args.use_fsdp:
-                        trainable_params_grads = [p.grad for p in trainable_params if p.grad is not None]
-                        trainable_params_total_norm = torch.norm(torch.stack([torch.norm(g.detach(), 2) for g in trainable_params_grads]), 2)
-                        max_grad_norm = linear_decay(args.max_grad_norm * args.initial_grad_norm_ratio, args.max_grad_norm, args.abnormal_norm_clip_start, global_step)
-                        if trainable_params_total_norm / max_grad_norm > 5 and global_step > args.abnormal_norm_clip_start:
-                            actual_max_grad_norm = max_grad_norm / min((trainable_params_total_norm / max_grad_norm), 10)
-                        else:
-                            actual_max_grad_norm = max_grad_norm
+                    if args.use_deepspeed or args.use_fsdp:
+                        accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
                     else:
-                        actual_max_grad_norm = args.max_grad_norm
-
-                    if not args.use_deepspeed and not args.use_fsdp and args.report_model_info and accelerator.is_main_process:
-                        if trainable_params_total_norm > 1 and global_step > args.abnormal_norm_clip_start:
-                            for name, param in transformer3d.named_parameters():
-                                if param.requires_grad:
-                                    writer.add_scalar(f'gradients/before_clip_norm/{name}', param.grad.norm(), global_step=global_step)
-
-                    norm_sum = accelerator.clip_grad_norm_(trainable_params, actual_max_grad_norm)
-                    if not args.use_deepspeed and not args.use_fsdp and args.report_model_info and accelerator.is_main_process:
-                        writer.add_scalar(f'gradients/norm_sum', norm_sum, global_step=global_step)
-                        writer.add_scalar(f'gradients/actual_max_grad_norm', actual_max_grad_norm, global_step=global_step)
+                        clip_gradients(
+                            accelerator, trainable_params, args.max_grad_norm, global_step,
+                            initial_grad_norm_ratio=args.initial_grad_norm_ratio,
+                            abnormal_norm_clip_start=args.abnormal_norm_clip_start,
+                            model=transformer3d, writer=writer if accelerator.is_main_process and args.report_model_info else None,
+                        )
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
@@ -1594,37 +1307,18 @@ def main():
 
                 if global_step % args.checkpointing_steps == 0:
                     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                )
-                                logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                for removing_checkpoint in removing_checkpoints:
-                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                    accelerator.defer_checkpoint_removal(removing_checkpoint)
+                        defer_checkpoint_cleanup(accelerator, args)
 
                         gc.collect()
                         torch.cuda.empty_cache()
                         torch.cuda.ipc_collect()
-                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         # Keep the checkpoint out of the progress bar rate: a minute-long save would
                         # otherwise land in the next step's interval and be shown as a slow step. The
                         # save also stages the whole state in host RAM (safetensors materializes every
                         # tensor as bytes) and leaves the freed blocks in the allocator caches, so the
                         # cache flushes run inside the same window.
                         with progress_bar.paused():
-                            accelerator.save_state(save_path)
+                            save_path = save_checkpoint(accelerator, args, global_step)
                             gc.collect()
                             torch.cuda.empty_cache()
                             torch.cuda.ipc_collect()
@@ -1675,8 +1369,7 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        accelerator.save_state(save_path)
+        save_path = save_checkpoint(accelerator, args, global_step)
         logger.info(f"Saved state to {save_path}")
 
     accelerator.end_training()

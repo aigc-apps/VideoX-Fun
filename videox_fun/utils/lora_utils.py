@@ -9,12 +9,15 @@ import json
 import math
 import os
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Type, Union
 
 import safetensors.torch
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 import torch.utils.checkpoint
 from diffusers.models.lora import LoRACompatibleConv, LoRACompatibleLinear
 from safetensors.torch import load_file
@@ -29,6 +32,113 @@ from videox_fun.utils.group_offload import (_get_top_level_group_offload_hook,
                                             register_auto_device_hook,
                                             safe_enable_group_offload,
                                             safe_remove_group_offloading)
+
+
+class LoRALinear(nn.Module):
+    """A frozen linear layer with an in-tree adapter and FP32 master weights."""
+
+    def __init__(self, base: nn.Linear, rank: int, alpha: float):
+        super().__init__()
+        if rank <= 0:
+            raise ValueError("LoRA rank must be positive")
+        self.base = base.requires_grad_(False)
+        self.scaling = alpha / rank
+        self.enabled = True
+        self.lora_down = nn.Parameter(torch.empty(rank, base.in_features, device=base.weight.device, dtype=torch.float32))
+        self.lora_up = nn.Parameter(torch.zeros(base.out_features, rank, device=base.weight.device, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.lora_down, a=math.sqrt(5))
+
+    # Models may read `linear.weight.dtype` off their projections to align activations with a mixed-precision
+    # checkpoint (MiniMax-H3 does), so the wrapper has to present the wrapped layer's own tensors under the usual
+    # names.
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.base.weight
+
+    @property
+    def bias(self) -> Optional[torch.Tensor]:
+        return self.base.bias
+
+    @property
+    def in_features(self) -> int:
+        return self.base.in_features
+
+    @property
+    def out_features(self) -> int:
+        return self.base.out_features
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        out = self.base(hidden_states)
+        if not self.enabled:
+            return out
+        update = F.linear(
+            F.linear(hidden_states, self.lora_down.to(hidden_states.dtype)),
+            self.lora_up.to(hidden_states.dtype),
+        )
+        return out + self.scaling * update.to(out.dtype)
+
+
+def inject_lora(module, target_names, rank, alpha, *, exclude=()):
+    """Attach linear adapters by qualified name suffix, before sharding or quantization."""
+    if isinstance(target_names, str):
+        target_names = target_names.split(",")
+    targets = tuple(name.strip() for name in target_names if name.strip())
+    if not targets:
+        raise ValueError("LoRA needs at least one target name")
+
+    layers = []
+    for name, layer in module.named_modules():
+        if isinstance(layer, LoRALinear):
+            raise ValueError(f"LoRA already attached to {name}")
+        if name and isinstance(layer, nn.Linear) and name not in exclude and name.endswith(targets):
+            layers.append((name, layer))
+    if not layers:
+        raise ValueError(f"No linear layer matches {targets}")
+
+    for name, layer in layers:
+        parent, _, key = name.rpartition(".")
+        setattr(module.get_submodule(parent), key, LoRALinear(layer, rank, alpha))
+    return len(layers)
+
+
+@torch.no_grad()
+def merge_lora_layers(module):
+    """Fold in-tree adapters into the frozen model for student-only inference."""
+    adapters = [(name, layer) for name, layer in module.named_modules() if isinstance(layer, LoRALinear)]
+    for name, layer in adapters:
+        if not layer.enabled or layer.base.weight.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError(f"Merge {name} before disabling adapters or quantizing the base")
+
+    for name, layer in adapters:
+        weight = layer.base.weight
+        delta = layer.lora_up.float() @ layer.lora_down.float()
+        weight.copy_(weight.float() + layer.scaling * delta.to(weight.device))
+        parent, _, key = name.rpartition(".")
+        setattr(module.get_submodule(parent), key, layer.base)
+    if adapters:
+        module._lora_merged = True
+    return len(adapters)
+
+
+@contextmanager
+def disable_lora(model):
+    """Temporarily bypass native linear and Kohya adapters, preserving their previous state."""
+    adapters = {}
+    for module in model.modules():
+        # apply_to can keep a Kohya adapter outside the transformer's module tree.
+        adapter = getattr(module.forward, "__self__", None)
+        if isinstance(module, (LoRALinear, LoRAModule)):
+            adapter = module
+        if isinstance(adapter, (LoRALinear, LoRAModule)):
+            adapters[adapter] = getattr(adapter, "enabled", True)
+
+    try:
+        for adapter in adapters:
+            adapter.enabled = False
+        yield model
+    finally:
+        for adapter, enabled in adapters.items():
+            adapter.enabled = enabled
 
 
 class LoRAModule(torch.nn.Module):
@@ -89,6 +199,7 @@ class LoRAModule(torch.nn.Module):
         torch.nn.init.zeros_(self.lora_up.weight)
 
         self.multiplier = multiplier
+        self.enabled = True
         self.org_module = org_module  # remove in applying
         self.dropout = dropout
         self.rank_dropout = rank_dropout
@@ -102,6 +213,8 @@ class LoRAModule(torch.nn.Module):
     def forward(self, x, *args, **kwargs):
         weight_dtype = x.dtype
         org_forwarded = self.org_forward(x)
+        if not getattr(self, "enabled", True):
+            return org_forwarded
 
         # module dropout
         if self.module_dropout is not None and self.training:
@@ -317,6 +430,44 @@ class LoRANetwork(torch.nn.Module):
             lora.apply_to()
             self.add_module(lora.lora_name, lora)
 
+    def register_unet_adapters(self, unet):
+        """Register the patched layers under their owning blocks for FSDP."""
+        paths = {id(module): name for name, module in unet.named_modules()}
+        self.unet_adapter_names = {}
+        for adapter in self.unet_loras:
+            layer = adapter.org_forward.__self__
+            prefix = paths[id(layer)] + ".lora_adapter"
+            layer.add_module("lora_adapter", adapter)
+            # A parameter must belong to exactly one shard.
+            delattr(self, adapter.lora_name)
+            self.unet_adapter_names[prefix] = adapter.lora_name
+
+    def unet_adapter_state_dict(self, state_dict):
+        """Export the original Kohya names after register_unet_adapters."""
+        weights = {}
+        for key, value in state_dict.items():
+            prefix, sep, suffix = key.partition(".lora_adapter.")
+            if sep:
+                name = self.unet_adapter_names.get(prefix + ".lora_adapter")
+                if name is not None:
+                    weights[f"{name}.{suffix}"] = value
+        if self.unet_loras and not weights:
+            raise ValueError("No registered LoRA weights in the gathered transformer state")
+        return weights
+
+    def load_unet_adapters(self, state_dict):
+        """Restore a standalone Kohya file without touching the frozen transformer."""
+        for adapter in self.unet_loras:
+            prefix = adapter.lora_name + "."
+            if prefix + "lora_down.weight" not in state_dict:
+                prefix = prefix.replace("lora_unet__", "lora_unet_", 1)
+            weights = {key: state_dict[prefix + key] for key in adapter.state_dict() if prefix + key in state_dict}
+            # The configured alpha is the fallback for older files without the buffer.
+            if "alpha" not in weights and hasattr(adapter, "alpha"):
+                weights["alpha"] = adapter.alpha
+            adapter.load_state_dict(weights)
+            adapter.scale = float(adapter.alpha) / adapter.lora_dim
+
     def set_multiplier(self, multiplier):
         self.multiplier = multiplier
         for lora in self.text_encoder_loras + self.unet_loras:
@@ -417,23 +568,23 @@ def create_network(
     )
     return network
 
+def _normalize_lora_key(key):
+    # PEFT names can include the default adapter name between A/B and weight.
+    key = key.replace("diffusion_model.", "")
+    if "lora_unet__" not in key:
+        key = "lora_unet__" + key
+    key = key.replace(".lora_A.default.", ".lora_down.").replace(".lora_A.", ".lora_down.")
+    key = key.replace(".lora_B.default.", ".lora_up.").replace(".lora_B.", ".lora_up.")
+    key = key.replace(".", "_")
+    for suffix in ("lora_up", "lora_down"):
+        ending = f"_{suffix}_weight"
+        if key.endswith(ending):
+            return key[:-len(ending)] + f".{suffix}.weight"
+    return key
+
+
 def convert_peft_lora_to_kohya_lora(state_dict, alpha=None):
-    new_state_dict = {}
-    for key, value in state_dict.items():
-        if "diffusion_model." in key:
-            key = key.replace("diffusion_model.", "")
-        if "lora_unet__" not in key:
-            key = "lora_unet__" + key
-        key = key.replace(".lora_A.default.", ".lora_down.")
-        key = key.replace(".lora_B.default.", ".lora_up.")
-        key = key.replace(".lora_A.", ".lora_down.")
-        key = key.replace(".lora_B.", ".lora_up.")
-        key = key.replace(".", "_")
-        if key.endswith("_lora_up_weight"):
-            key = key[:-15] + ".lora_up.weight"
-        if key.endswith("_lora_down_weight"):
-            key = key[:-17] + ".lora_down.weight"
-        new_state_dict[key] = value
+    new_state_dict = {_normalize_lora_key(key): value for key, value in state_dict.items()}
     if alpha is not None:
         for key in tuple(new_state_dict):
             if key.endswith(".lora_down.weight"):
@@ -710,398 +861,160 @@ def convert_taomate_h3_adapter(
     }
 
 
-def merge_lora(pipeline, lora_path, multiplier, device='cpu', dtype=torch.float32, state_dict=None, transformer_only=False, sub_transformer_name="transformer"):
-    if lora_path is None:
-        return pipeline
-
-    print(f"[LoRA Merge] Starting to merge LoRA from: {lora_path if lora_path else 'state_dict'}")
-    print(f"[LoRA Merge] Multiplier: {multiplier}, Device: {device}, Dtype: {dtype}")
-
-    LORA_PREFIX_TRANSFORMER = "lora_unet"
-    LORA_PREFIX_TEXT_ENCODER = "lora_te"
-
-    if state_dict is None:
-        if os.path.isdir(lora_path):
-            # An official TaoMate-H3 adapter directory: validated and converted to the kohya layout
-            # in memory, then merged like any other checkpoint.
-            print(f"[LoRA Merge] Detected an official TaoMate-H3 adapter directory, converting...")
-            loaded = load_taomate_h3_adapter(lora_path)
-            state_dict = official_to_kohya_lora_state_dict(loaded)
-        elif lora_path.endswith("safetensors"):
-            print(f"[LoRA Merge] Loading safetensors file...")
-            state_dict = load_lora_safetensors(lora_path)
-        else:
-            print(f"[LoRA Merge] Loading pytorch file...")
-            state_dict = torch.load(lora_path, map_location="cpu")
-    else:
-        print(f"[LoRA Merge] Using provided state_dict")
-        state_dict = state_dict
-
-    updates = defaultdict(dict)
-    for key, value in state_dict.items():
-        if "diffusion_model." in key:
-            key = key.replace("diffusion_model.", "")
-        if "lora_unet__" not in key:
-            key = "lora_unet__" + key
-        key = key.replace(".", "_")
-        if key.endswith("_lora_up_weight"):
-            key = key[:-15] + ".lora_up.weight"
-        if key.endswith("_lora_down_weight"):
-            key = key[:-17] + ".lora_down.weight"
-        if key.endswith("_lora_A_default_weight"):
-            key = key[:-22] + ".lora_A.weight"
-        if key.endswith("_lora_B_default_weight"):
-            key = key[:-22] + ".lora_B.weight"
-        if key.endswith("_lora_A_weight"):
-            key = key[:-14] + ".lora_A.weight"
-        if key.endswith("_lora_B_weight"):
-            key = key[:-14] + ".lora_B.weight"
-        if key.endswith("_alpha"):
-            key = key[:-6] + ".alpha"
-        key = key.replace(".lora_A.default.", ".lora_down.")
-        key = key.replace(".lora_B.default.", ".lora_up.")
-        key = key.replace(".lora_A.", ".lora_down.")
-        key = key.replace(".lora_B.", ".lora_up.")
-        layer, elem = key.split('.', 1)
-        updates[layer][elem] = value
-
-    print(f"[LoRA Merge] Organized into {len(updates)} layers")
-
-    sequential_cpu_offload_flag = False
-    if pipeline.transformer.device == torch.device(type="meta"):
-        print(f"[LoRA Merge] Removing hooks for meta device...")
-        pipeline.remove_all_hooks()
-        sequential_cpu_offload_flag = True
-        offload_device = pipeline._offload_device
-
-    merged_count = 0
-    skipped_count = 0
-    error_count = 0
-
-    for layer, elems in updates.items():
-        if "lora_te" in layer:
-            if transformer_only:
-                skipped_count += 1
-                continue
-            else:
-                layer_infos = layer.split(LORA_PREFIX_TEXT_ENCODER + "_")[-1].split("_")
-                curr_layer = pipeline.text_encoder
-        else:
-            layer_infos = layer.split(LORA_PREFIX_TRANSFORMER + "_")[-1].split("_")
-            curr_layer = getattr(pipeline, sub_transformer_name)
-
-        try:
-            curr_layer = curr_layer.__getattr__("_".join(layer_infos[1:]))
-        except Exception:
-            temp_name = layer_infos.pop(0)
-            try:
-                while len(layer_infos) > -1:
-                    try:
-                        curr_layer = curr_layer.__getattr__(temp_name + "_" + "_".join(layer_infos))
-                        break
-                    except Exception:
-                        try:
-                            curr_layer = curr_layer.__getattr__(temp_name)
-                            if len(layer_infos) > 0:
-                                temp_name = layer_infos.pop(0)
-                            elif len(layer_infos) == 0:
-                                break
-                        except Exception:
-                            if len(layer_infos) == 0:
-                                print(f'[LoRA Merge] Warning: Error loading layer in front search: {layer}. Try it in back search.')
-                            if len(temp_name) > 0:
-                                temp_name += "_" + layer_infos.pop(0)
-                            else:
-                                temp_name = layer_infos.pop(0)
-            except Exception:
-                if "lora_te" in layer:
-                    if transformer_only:
-                        skipped_count += 1
-                        continue
-                    else:
-                        layer_infos = layer.split(LORA_PREFIX_TEXT_ENCODER + "_")[-1].split("_")
-                        curr_layer = pipeline.text_encoder
-                else:
-                    layer_infos = layer.split(LORA_PREFIX_TRANSFORMER + "_")[-1].split("_")
-                    curr_layer = getattr(pipeline, sub_transformer_name)
-
-                len_layer_infos = len(layer_infos)
-                start_index     = 0 if len_layer_infos >= 1 and len(layer_infos[0]) > 0 else 1
-                end_indx        = len_layer_infos
-
-                error_flag      = False if len_layer_infos >= 1 else True
-                while start_index < len_layer_infos:
-                    try:
-                        if start_index >= end_indx:
-                            print(f'[LoRA Merge] Error: Failed to load layer in back search: {layer}')
-                            error_flag = True
-                            break
-                        curr_layer = curr_layer.__getattr__("_".join(layer_infos[start_index:end_indx]))
-                        start_index = end_indx
-                        end_indx = len_layer_infos
-                    except Exception:
-                        end_indx -= 1
-                if error_flag:
-                    error_count += 1
-                    continue
-
-        # A qfloat4/qfloat8 model stores this layer's weight packed (uint8 nibbles, or
-        # fp8 with a scale buffer). Folding a LoRA delta into those bytes -- or the
-        # `.to(dtype)` below casting them to bf16 numbers -- would silently corrupt the
-        # weight, so dequantize this one layer to full precision first and re-pack it
-        # afterwards. Per layer, not whole model: materializing every layer in bf16
-        # would need the very memory the packing was chosen to save.
-        was_fp4 = float4_dequantize_linear(curr_layer, dtype)
-        was_fp8 = (not was_fp4) and float8_dequantize_linear(curr_layer, dtype)
-
-        origin_dtype = curr_layer.weight.data.dtype
-        origin_device = curr_layer.weight.data.device
-
-        # A model can deliberately keep individual projections in FP32 even
-        # when its normal compute dtype is BF16. Never round the base weights
-        # or bias to BF16 merely to merge an adapter into such a projection.
-        merge_dtype = torch.float32 if origin_dtype == torch.float32 else dtype
-        curr_layer = curr_layer.to(device, merge_dtype)
-        weight_up = elems['lora_up.weight'].to(device, merge_dtype)
-        weight_down = elems['lora_down.weight'].to(device, merge_dtype)
-        
-        if 'alpha' in elems.keys():
-            alpha = elems['alpha'].item() / weight_up.shape[1]
-        else:
-            alpha = 1.0
-
-        if len(weight_up.shape) == 4:
-            curr_layer.weight.data += multiplier * alpha * torch.mm(
-                weight_up.squeeze(3).squeeze(2), weight_down.squeeze(3).squeeze(2)
-            ).unsqueeze(2).unsqueeze(3)
-        elif len(weight_up.shape) == 5:
-            # lora_up: (out_dim, lora_dim, 1, 1, 1) → (out_dim, lora_dim)
-            # lora_down: (lora_dim, in_dim, kD, kH, kW) → (lora_dim, in_dim*kD*kH*kW)
-            up_2d = weight_up.reshape(weight_up.shape[0], weight_up.shape[1])
-            down_2d = weight_down.reshape(weight_down.shape[0], -1)
-            curr_layer.weight.data += multiplier * alpha * torch.mm(up_2d, down_2d).reshape(curr_layer.weight.data.shape)
-        else:
-            curr_layer.weight.data += multiplier * alpha * torch.mm(weight_up, weight_down)
-        curr_layer = curr_layer.to(origin_device, origin_dtype)
-
-        # Re-pack the merged full-precision weight so the model stays quantized for
-        # generation, restoring the per-forward dequant wrapper the merge removed.
-        if was_fp4:
-            float4_quantize_linear(curr_layer, dtype, device=origin_device)
-        elif was_fp8:
-            float8_quantize_linear(curr_layer, dtype, device=origin_device)
-        merged_count += 1
-
-    print(f"[LoRA Merge] Completed: {merged_count} layers merged, {skipped_count} layers skipped, {error_count} errors")
-
-    if sequential_cpu_offload_flag:
-        print(f"[LoRA Merge] Re-enabling sequential CPU offload...")
-        pipeline.enable_sequential_cpu_offload(device=offload_device)
-    else:
-        # When group offload is active, remove and re-apply it on the whole pipeline
-        # so that all ModuleGroup.cpu_param_dict references are rebuilt from the
-        # freshly-merged weights. A simple _maybe_remove_and_reapply is not enough
-        # because .to() during merge creates new tensor objects that break cached refs.
-        try:
-            local_transformer = getattr(pipeline, sub_transformer_name)
-            if _is_group_offload_enabled(local_transformer):
-                print(f"[LoRA Merge] Removing group offload hooks from pipeline...")
-                safe_remove_group_offloading(pipeline)
-                print(f"[LoRA Merge] Re-applying group offload hooks to pipeline...")
-                register_auto_device_hook(getattr(pipeline, sub_transformer_name))
-                safe_enable_group_offload(
-                    pipeline,
-                    onload_device=device, offload_device="cpu", offload_type="leaf_level", use_stream=True
-                )
-                print(pipeline._execution_device)
-        except Exception as e:
-            print(f"[LoRA Merge] Warning: Failed to refresh group offload: {e}")
-    print(f"[LoRA Merge] ✓ LoRA merge finished successfully")
-    return pipeline
-
-# TODO: Refactor with merge_lora.
-def unmerge_lora(pipeline, lora_path, multiplier=1, device="cpu", dtype=torch.float32, sub_transformer_name="transformer"):
-    if lora_path is None:
-        return pipeline
-
-    print(f"[LoRA Unmerge] Starting to unmerge LoRA from: {lora_path}")
-    print(f"[LoRA Unmerge] Multiplier: {multiplier}, Device: {device}, Dtype: {dtype}")
-
-    """Unmerge state_dict in LoRANetwork from the pipeline in diffusers."""
-    LORA_PREFIX_UNET = "lora_unet"
-    LORA_PREFIX_TEXT_ENCODER = "lora_te"
-
+def _load_lora_weights(lora_path):
+    # Official TaoMate-H3 adapters need conversion to the Kohya layout.
     if os.path.isdir(lora_path):
-        # Same detection as `merge_lora`: an official TaoMate-H3 adapter directory is converted to
-        # the kohya layout in memory first.
-        print(f"[LoRA Unmerge] Detected an official TaoMate-H3 adapter directory, converting...")
-        loaded = load_taomate_h3_adapter(lora_path)
-        state_dict = official_to_kohya_lora_state_dict(loaded)
-    elif lora_path.endswith("safetensors"):
-        print(f"[LoRA Unmerge] Loading safetensors file...")
-        state_dict = load_lora_safetensors(lora_path)
-    else:
-        print(f"[LoRA Unmerge] Loading pytorch file...")
-        state_dict = torch.load(lora_path, map_location="cpu")
+        return official_to_kohya_lora_state_dict(load_taomate_h3_adapter(lora_path))
+    if lora_path.endswith("safetensors"):
+        return load_lora_safetensors(lora_path)
+    return torch.load(lora_path, map_location="cpu")
 
+
+def _group_lora_weights(state_dict):
     updates = defaultdict(dict)
     for key, value in state_dict.items():
-        if "diffusion_model." in key:
-            key = key.replace("diffusion_model.", "")
-        if "lora_unet__" not in key:
-            key = "lora_unet__" + key
-        key = key.replace(".", "_")
-        if key.endswith("_lora_up_weight"):
-            key = key[:-15] + ".lora_up.weight"
-        if key.endswith("_lora_down_weight"):
-            key = key[:-17] + ".lora_down.weight"
-        if key.endswith("_lora_A_default_weight"):
-            key = key[:-22] + ".lora_A.weight"
-        if key.endswith("_lora_B_default_weight"):
-            key = key[:-22] + ".lora_B.weight"
-        if key.endswith("_lora_A_weight"):
-            key = key[:-14] + ".lora_A.weight"
-        if key.endswith("_lora_B_weight"):
-            key = key[:-14] + ".lora_B.weight"
-        if key.endswith("_alpha"):
-            key = key[:-6] + ".alpha"
-        key = key.replace(".lora_A.default.", ".lora_down.")
-        key = key.replace(".lora_B.default.", ".lora_up.")
-        key = key.replace(".lora_A.", ".lora_down.")
-        key = key.replace(".lora_B.", ".lora_up.")
-        layer, elem = key.split('.', 1)
-        updates[layer][elem] = value
+        key = _normalize_lora_key(key)
+        # Some checkpoints already use flattened PEFT keys.
+        for suffix, weight in (("_lora_A_default_weight", "lora_down.weight"),
+                               ("_lora_B_default_weight", "lora_up.weight"),
+                               ("_lora_A_weight", "lora_down.weight"),
+                               ("_lora_B_weight", "lora_up.weight"),
+                               ("_alpha", "alpha")):
+            if key.endswith(suffix):
+                key = key[:-len(suffix)] + "." + weight
+                break
+        layer, name = key.split(".", 1)
+        updates[layer][name] = value
+    return updates
 
-    print(f"[LoRA Unmerge] Organized into {len(updates)} layers")
 
-    sequential_cpu_offload_flag = False
-    if pipeline.transformer.device == torch.device(type="meta"):
-        print(f"[LoRA Unmerge] Removing hooks for meta device...")
-        pipeline.remove_all_hooks()
-        sequential_cpu_offload_flag = True
+def _get_lora_layer(model, name):
+    # Kohya uses underscores for both module boundaries and attribute names.
+    # Prefer a direct match, then try short and long prefixes in turn.
+    parts = name.split("_")
+    for longest_first in (False, True):
+        layer = model
+        start = 0
+        while start < len(parts):
+            remaining = "_".join(parts[start:])
+            if remaining in layer._modules:
+                return layer._modules[remaining]
+            ends = range(start + 1, len(parts))
+            if longest_first:
+                ends = reversed(ends)
+            for end in ends:
+                child = "_".join(parts[start:end])
+                if child in layer._modules:
+                    layer = layer._modules[child]
+                    start = end
+                    break
+            else:
+                break
+    return None
 
-    unmerged_count = 0
-    error_count = 0
 
-    for layer, elems in updates.items():
-
-        if "lora_te" in layer:
-            layer_infos = layer.split(LORA_PREFIX_TEXT_ENCODER + "_")[-1].split("_")
-            curr_layer = pipeline.text_encoder
+@torch.no_grad()
+def _update_lora_weight(layer, weights, multiplier, device, dtype):
+    # Only unpack the current projection. Casting packed weights directly corrupts them.
+    was_fp4 = float4_dequantize_linear(layer, dtype)
+    was_fp8 = not was_fp4 and float8_dequantize_linear(layer, dtype)
+    origin_dtype = layer.weight.dtype
+    origin_device = layer.weight.device
+    # Preserve projections that deliberately stay in FP32 on a BF16 model.
+    merge_dtype = torch.float32 if origin_dtype == torch.float32 else dtype
+    try:
+        up = weights["lora_up.weight"].to(device, merge_dtype)
+        down = weights["lora_down.weight"].to(device, merge_dtype)
+        alpha = weights["alpha"].item() / up.shape[1] if "alpha" in weights else 1.0
+        if up.ndim in (4, 5):
+            # Flatten the spatial kernel for Conv2d and Conv3d.
+            up = up.reshape(up.shape[0], up.shape[1])
+            down = down.flatten(1)
+            delta = torch.mm(up, down).reshape(layer.weight.shape)
         else:
-            layer_infos = layer.split(LORA_PREFIX_UNET + "_")[-1].split("_")
-            curr_layer = getattr(pipeline, sub_transformer_name)
-
-        try:
-            curr_layer = curr_layer.__getattr__("_".join(layer_infos[1:]))
-        except Exception:
-            temp_name = layer_infos.pop(0)
-            try:
-                while len(layer_infos) > -1:
-                    try:
-                        curr_layer = curr_layer.__getattr__(temp_name + "_" + "_".join(layer_infos))
-                        break
-                    except Exception:
-                        try:
-                            curr_layer = curr_layer.__getattr__(temp_name)
-                            if len(layer_infos) > 0:
-                                temp_name = layer_infos.pop(0)
-                            elif len(layer_infos) == 0:
-                                break
-                        except Exception:
-                            if len(layer_infos) == 0:
-                                print(f'[LoRA Unmerge] Warning: Error loading layer in front search: {layer}. Try it in back search.')
-                            if len(temp_name) > 0:
-                                temp_name += "_" + layer_infos.pop(0)
-                            else:
-                                temp_name = layer_infos.pop(0)
-            except Exception:
-                if "lora_te" in layer:
-                    layer_infos = layer.split(LORA_PREFIX_TEXT_ENCODER + "_")[-1].split("_")
-                    curr_layer = pipeline.text_encoder
-                else:
-                    layer_infos = layer.split(LORA_PREFIX_UNET + "_")[-1].split("_")
-                    curr_layer = getattr(pipeline, sub_transformer_name)
-                len_layer_infos = len(layer_infos)
-
-                start_index     = 0 if len_layer_infos >= 1 and len(layer_infos[0]) > 0 else 1
-                end_indx        = len_layer_infos
-
-                error_flag      = False if len_layer_infos >= 1 else True
-                while start_index < len_layer_infos:
-                    try:
-                        if start_index >= end_indx:
-                            print(f'[LoRA Unmerge] Error: Failed to load layer in back search: {layer}')
-                            error_flag = True
-                            break
-                        curr_layer = curr_layer.__getattr__("_".join(layer_infos[start_index:end_indx]))
-                        start_index = end_indx
-                        end_indx = len_layer_infos
-                    except Exception:
-                        end_indx -= 1
-                if error_flag:
-                    error_count += 1
-                    continue
-
-        # Mirror of merge_lora: dequantize a packed qfloat4/qfloat8 weight before
-        # subtracting the LoRA delta, then re-pack it so the model stays quantized.
-        was_fp4 = float4_dequantize_linear(curr_layer, dtype)
-        was_fp8 = (not was_fp4) and float8_dequantize_linear(curr_layer, dtype)
-
-        origin_dtype = curr_layer.weight.data.dtype
-        origin_device = curr_layer.weight.data.device
-
-        merge_dtype = torch.float32 if origin_dtype == torch.float32 else dtype
-        curr_layer = curr_layer.to(device, merge_dtype)
-        weight_up = elems['lora_up.weight'].to(device, merge_dtype)
-        weight_down = elems['lora_down.weight'].to(device, merge_dtype)
-        
-        if 'alpha' in elems.keys():
-            alpha = elems['alpha'].item() / weight_up.shape[1]
-        else:
-            alpha = 1.0
-
-        if len(weight_up.shape) == 4:
-            curr_layer.weight.data -= multiplier * alpha * torch.mm(
-                weight_up.squeeze(3).squeeze(2), weight_down.squeeze(3).squeeze(2)
-            ).unsqueeze(2).unsqueeze(3)
-        elif len(weight_up.shape) == 5:
-            # lora_up: (out_dim, lora_dim, 1, 1, 1) → (out_dim, lora_dim)
-            # lora_down: (lora_dim, in_dim, kD, kH, kW) → (lora_dim, in_dim*kD*kH*kW)
-            up_2d = weight_up.reshape(weight_up.shape[0], weight_up.shape[1])
-            down_2d = weight_down.reshape(weight_down.shape[0], -1)
-            curr_layer.weight.data -= multiplier * alpha * torch.mm(up_2d, down_2d).reshape(curr_layer.weight.data.shape)
-        else:
-            curr_layer.weight.data -= multiplier * alpha * torch.mm(weight_up, weight_down)
-        curr_layer = curr_layer.to(origin_device, origin_dtype)
-
+            delta = torch.mm(up, down)
+        layer.to(device, merge_dtype)
+        layer.weight.add_(multiplier * alpha * delta)
+    finally:
+        layer.to(origin_device, origin_dtype)
         if was_fp4:
-            float4_quantize_linear(curr_layer, dtype, device=origin_device)
+            float4_quantize_linear(layer, dtype, device=origin_device)
         elif was_fp8:
-            float8_quantize_linear(curr_layer, dtype, device=origin_device)
-        unmerged_count += 1
+            float8_quantize_linear(layer, dtype, device=origin_device)
 
-    print(f"[LoRA Unmerge] Completed: {unmerged_count} layers unmerged, {error_count} errors")
 
-    if sequential_cpu_offload_flag:
-        print(f"[LoRA Unmerge] Re-enabling sequential CPU offload...")
-        pipeline.enable_sequential_cpu_offload(device=device)
-    else:
-        # Same as merge_lora: remove and re-apply group offload on the whole pipeline
-        # to rebuild cpu_param_dict with the post-unmerge weights.
-        try:
-            local_transformer = getattr(pipeline, sub_transformer_name)
-            if _is_group_offload_enabled(local_transformer):
-                print(f"[LoRA Unmerge] Removing group offload hooks from pipeline...")
-                safe_remove_group_offloading(pipeline)
-                print(f"[LoRA Unmerge] Re-applying group offload hooks to pipeline...")
-                register_auto_device_hook(getattr(pipeline, sub_transformer_name))
-                safe_enable_group_offload(
-                    pipeline,
-                    onload_device=device, offload_device="cpu", offload_type="leaf_level", use_stream=True
-                )
-        except Exception as e:
-            print(f"[LoRA Unmerge] Warning: Failed to refresh group offload: {e}")
+def _apply_lora_weights(
+    pipeline, state_dict, multiplier, device, dtype, sub_transformer_name, *, transformer_only=False, unmerge=False
+):
+    action = "Unmerge" if unmerge else "Merge"
+    updates = _group_lora_weights(state_dict)
+    sequential_offload = pipeline.transformer.device == torch.device("meta")
+    if sequential_offload:
+        pipeline.remove_all_hooks()
+        offload_device = device if unmerge else pipeline._offload_device
 
-    print(f"[LoRA Unmerge] ✓ LoRA unmerge finished successfully")
+    applied = skipped = errors = 0
+    try:
+        for name, weights in updates.items():
+            if "lora_te_" in name:
+                if transformer_only:
+                    skipped += 1
+                    continue
+                model = pipeline.text_encoder
+                name = name.rsplit("lora_te_", 1)[-1]
+            else:
+                model = getattr(pipeline, sub_transformer_name)
+                name = name.rsplit("lora_unet_", 1)[-1]
+                if name.startswith("_"):
+                    name = name[1:]
+
+            layer = _get_lora_layer(model, name)
+            if layer is None:
+                print(f"[LoRA {action}] Failed to find layer: {name}")
+                errors += 1
+                continue
+            _update_lora_weight(layer, weights, -multiplier if unmerge else multiplier, device, dtype)
+            applied += 1
+    finally:
+        if sequential_offload:
+            pipeline.enable_sequential_cpu_offload(device=offload_device)
+        else:
+            # Rebuild group offload references after moving the weights between devices.
+            try:
+                if _is_group_offload_enabled(getattr(pipeline, sub_transformer_name)):
+                    safe_remove_group_offloading(pipeline)
+                    register_auto_device_hook(getattr(pipeline, sub_transformer_name))
+                    safe_enable_group_offload(
+                        pipeline, onload_device=device, offload_device="cpu", offload_type="leaf_level", use_stream=True
+                    )
+            except Exception as e:
+                print(f"[LoRA {action}] Warning: Failed to refresh group offload: {e}")
+
+    print(f"[LoRA {action}] Completed: {applied} layers updated, {skipped} layers skipped, {errors} errors")
     return pipeline
+
+
+def merge_lora(
+    pipeline, lora_path, multiplier, device="cpu", dtype=torch.float32, state_dict=None,
+    transformer_only=False, sub_transformer_name="transformer",
+):
+    if lora_path is None:
+        return pipeline
+
+    print(f"[LoRA Merge] Loading {lora_path or 'state_dict'} with multiplier {multiplier}")
+    if state_dict is None:
+        state_dict = _load_lora_weights(lora_path)
+    return _apply_lora_weights(
+        pipeline, state_dict, multiplier, device, dtype, sub_transformer_name, transformer_only=transformer_only
+    )
+
+
+def unmerge_lora(
+    pipeline, lora_path, multiplier=1, device="cpu", dtype=torch.float32, sub_transformer_name="transformer",
+):
+    if lora_path is None:
+        return pipeline
+
+    print(f"[LoRA Unmerge] Removing {lora_path} with multiplier {multiplier}")
+    state_dict = _load_lora_weights(lora_path)
+    return _apply_lora_weights(pipeline, state_dict, multiplier, device, dtype, sub_transformer_name, unmerge=True)

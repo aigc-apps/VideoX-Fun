@@ -968,6 +968,8 @@ python examples/wan2.2/predict_ti2v.py
 
 根据需求修改编辑 `examples/wan2.2/predict_ti2v.py`，初次推理重点关注如下参数，如果对其他参数感兴趣，请查看上方的推理参数解析。
 
+5B 使用 `--train_mode="ti2v"`、`--boundary_type="full"` 和 `config/wan2.2/wan_civitai_5b.yaml`。图生分支固定首帧，只对生成区域计算蒸馏和去噪损失。验证按训练时间步执行随机采样。用四步蒸馏权重推理时开启 `stochastic_sampling`，普通权重保持默认值 `False`。
+
 ```python
 # 根据显卡显存选择
 GPU_memory_mode = "sequential_cpu_offload"
@@ -978,6 +980,9 @@ transformer_path = None
 # TI2V只有一个模型，transformer_high_path不使用
 transformer_high_path = None  
 # 蒸馏模型通常使用 4 步
+sampler_name = "Flow"
+stochastic_sampling = True
+shift = 5
 num_inference_steps = 4
 # 蒸馏模型 guidance_scale 通常为 1.0
 guidance_scale = 1.0

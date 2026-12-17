@@ -968,6 +968,8 @@ python examples/wan2.2/predict_ti2v.py
 
 Edit `examples/wan2.2/predict_ti2v.py` according to your needs. For first-time inference, focus on the following key parameters. For other parameters, please refer to the inference parameter descriptions above.
 
+For 5B, use `--train_mode="ti2v"`, `--boundary_type="full"` and `config/wan2.2/wan_civitai_5b.yaml`. The image-conditioned branch keeps the first frame fixed and computes both losses on generated positions only. Validation uses stochastic sampling on the training grid. Enable `stochastic_sampling` for four-step DMD weights and keep the default `False` for regular weights.
+
 ```python
 # Choose based on GPU memory
 GPU_memory_mode = "sequential_cpu_offload"
@@ -978,6 +980,9 @@ transformer_path = None
 # TI2V has only one model, transformer_high_path is not used
 transformer_high_path = None  
 # Distillation models typically use 4 steps
+sampler_name = "Flow"
+stochastic_sampling = True
+shift = 5
 num_inference_steps = 4
 # Distillation models guidance_scale is typically 1.0
 guidance_scale = 1.0

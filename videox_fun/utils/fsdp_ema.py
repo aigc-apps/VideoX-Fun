@@ -1,6 +1,7 @@
 # FSDP-aware EMA shadow copies shared by the training scripts.
 """FSDP-aware EMA shadows: the full-module `FSDPEMA` and the LoRA-only `LORAFSDPEMA`."""
 import os
+from contextlib import contextmanager
 
 import torch
 
@@ -303,6 +304,26 @@ class LORAFSDPEMA:
                 continue
             param.detach().copy_(self._backup[name])
         self._backup = None
+
+    @torch.no_grad()
+    def reinit_from(self, named_parameters):
+        """Start a delayed EMA without replacing the object registered with Accelerate."""
+        for name, param in named_parameters:
+            self.shadow[name].copy_(param.detach())
+
+    @contextmanager
+    def average_parameters(self, named_parameters, *, partition=None):
+        """Temporarily expose the EMA shards for export and always restore live weights."""
+        if partition is not None:
+            partition()
+        self.store(named_parameters)
+        try:
+            self.copy_to(named_parameters)
+            yield
+        finally:
+            if partition is not None:
+                partition()
+            self.restore(named_parameters)
 
     def save_shards(self, output_dir, rank):
         r"""Write the rank-local shadow shards next to the checkpoint.

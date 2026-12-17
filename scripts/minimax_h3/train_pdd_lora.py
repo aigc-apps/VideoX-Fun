@@ -46,17 +46,16 @@ import json
 import logging
 import math
 import os
-import shutil
 import sys
 import time
 import warnings
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import accelerate
 import diffusers
 import numpy as np
 import torch
-import torch.nn.functional as F
 import transformers
 from accelerate import Accelerator
 from accelerate.logging import get_logger
@@ -65,7 +64,6 @@ from accelerate.utils import ProjectConfiguration, set_seed
 from diffusers.optimization import get_scheduler
 from diffusers.training_utils import EMAModel
 from diffusers.utils.torch_utils import is_compiled_module
-from packaging import version
 from torch.utils.data import DataLoader, Dataset
 from transformers.utils import ContextManagers
 
@@ -89,37 +87,32 @@ from videox_fun.models import (AutoencoderKLMiniMaxH3,
                                MiniMaxH3Transformer3DModel, Qwen2TokenizerFast,
                                Qwen3VLForConditionalGeneration,
                                Qwen3VLProcessor)
-from videox_fun.models.minimax_h3_pdd import (attach_parallel_decoder,
+from videox_fun.models.minimax_h3_pdd import (pdd_step_callback,
                                               pdd_teacher_mean_velocity,
-                                              set_parallel_plan)
+                                              prepare_pdd_model, set_parallel_plan)
 from videox_fun.pipeline import MiniMaxH3Pipeline
 from videox_fun.pipeline.pipeline_minimax_h3 import (
     MINIMAX_H3_KEYFRAME_NOISE_AUG, align_num_frames, audio_latent_num_frames,
     build_packed_sequence, build_ref2va_packed_sequence, build_row_timesteps,
     check_ref2va_references, normalize_ref2va_references,
     patchify_video_latents, video_latent_num_frames)
-from videox_fun.utils import (add_training_precision_args,
-                              PDD_EMA_WEIGHTS_NAME,
-                              PDD_LEGACY_LIVE_WEIGHTS_NAME, PDD_WEIGHTS_NAME,
-                              MiniMaxH3Scheduler, PauseAwareTqdm,
-                              PDDLoRALinear, PDDParallelHead, add_pdd_lora,
+from videox_fun.utils import (PDD_EMA_WEIGHTS_NAME, PDD_LEGACY_LIVE_WEIGHTS_NAME,
+                              PDD_WEIGHTS_NAME, LoRALinear, MiniMaxH3Scheduler,
+                              PDDParallelHead, PauseAwareTqdm,
+                              add_training_precision_args, compute_mse_loss,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_optimizer,
-                              initialize_training_seed, pdd_sampling_plan,
-                              pdd_state_dict, pdd_teacher_mode, pdd_time_grid,
-                              pdd_training_plan, save_videos_with_audio_grid)
+                              defer_checkpoint_cleanup, initialize_training_seed,
+                              linear_decay, load_pdd_state_dict, pdd_state_dict,
+                              pdd_teacher_mode, pdd_time_grid, pdd_training_plan,
+                              register_checkpoint_hooks, resume_from_checkpoint,
+                              save_checkpoint, save_lora_weights,
+                              save_videos_with_audio_grid)
 
 # Silences diffusers' `randn_tensor` notice about CPU generators producing CUDA tensors (the tensor is created
 # on CPU and moved to GPU; harmless, only a marginal speed note).
 warnings.filterwarnings("ignore", message="The passed generator was created on")
 
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    return initial_value + step_size * current_step
 
 
 # The `ref2va` request cache flattens its ragged reference structure into tensors (safetensors holds tensors only):
@@ -183,6 +176,8 @@ class FL2VATrajectory:
     (with a new prompt) once it reaches the end of the grid.
     """
 
+    reference_noise = 0.0
+
     def __init__(self, geometry, patch_size, latent_channels, audio_channels, condition_iter, device):
         self.geometry = geometry
         self.patch_size = patch_size
@@ -198,13 +193,7 @@ class FL2VATrajectory:
         # picking at random from a whole in-memory cache: each rank now sees a distinct slice of the data.
         cached = next(self.condition_iter)
         self.prompt_embeds = cached["prompt_embeds"].to(self.device)
-        text_token_tags = cached["text_token_tags"]
-        if not torch.is_tensor(text_token_tags):
-            text_token_tags = torch.tensor(text_token_tags, dtype=torch.long)
-        else:
-            # `accelerator.prepare` moves the cached conditioning onto the GPU, but `build_packed_sequence` assembles
-            # the layout on CPU (its outputs are moved to `self.device` just below), so keep the tags on CPU to match.
-            text_token_tags = text_token_tags.cpu()
+        text_token_tags = torch.as_tensor(cached["text_token_tags"], dtype=torch.long, device="cpu")
         self.layout = build_packed_sequence(
             text_token_tags,
             num_latent_frames,
@@ -213,6 +202,10 @@ class FL2VATrajectory:
             num_audio_latents,
             self.patch_size,
         )
+        self.init_latents()
+
+    def init_latents(self):
+        num_latent_frames, latent_height, latent_width, num_audio_latents = self.geometry
         self.indices = {
             name: getattr(self.layout, name).to(self.device)
             for name in ("token_tags", "position_ids", "video_indices", "audio_indices", "text_indices")
@@ -228,8 +221,9 @@ class FL2VATrajectory:
         self.index = 0
 
     def forward_kwargs(self, video_time, audio_time):
+        reference_time = max(float(video_time), self.reference_noise)
         unique_timesteps, timestep_indices = build_row_timesteps(
-            self.layout, float(video_time), float(audio_time), float(video_time), 1.0
+            self.layout, float(video_time), float(audio_time), reference_time, 1.0
         )
         return dict(
             encoder_hidden_states=self.prompt_embeds,
@@ -246,7 +240,7 @@ class FL2VATrajectory:
         return video_tail, audio_tail
 
 
-class Ref2VATrajectory:
+class Ref2VATrajectory(FL2VATrajectory):
     r"""
     One rank's carried trajectory of the data-free PDD algorithm, on a `ref2va` layout.
 
@@ -255,15 +249,11 @@ class Ref2VATrajectory:
     trajectory and never move; only the generated tail is rolled forward and supervised.
     """
 
+    reference_noise = MINIMAX_H3_KEYFRAME_NOISE_AUG
+
     def __init__(self, geometry, patch_size, latent_channels, audio_channels, condition_iter, scheduler, device):
-        self.geometry = geometry
-        self.patch_size = patch_size
-        self.latent_channels = latent_channels
-        self.audio_channels = audio_channels
-        self.condition_iter = condition_iter
+        super().__init__(geometry, patch_size, latent_channels, audio_channels, condition_iter, device)
         self.scheduler = scheduler
-        self.device = device
-        self.index = None
 
     def reset(self):
         num_latent_frames, latent_height, latent_width, num_audio_latents = self.geometry
@@ -273,13 +263,7 @@ class Ref2VATrajectory:
         references = [SimpleNamespace(kind=kind, has_audio=has_audio) for kind, has_audio in request["reference_kinds"]]
         condition_latents = request["condition_latents"]
         audio_condition_latents = request["audio_condition_latents"]
-        text_token_tags = request["text_token_tags"]
-        if not torch.is_tensor(text_token_tags):
-            text_token_tags = torch.tensor(text_token_tags, dtype=torch.long)
-        else:
-            # `accelerator.prepare` moves the cached conditioning onto the GPU, but `build_ref2va_packed_sequence`
-            # assembles the layout on CPU (its outputs are moved to `self.device` just below), so keep the tags there.
-            text_token_tags = text_token_tags.cpu()
+        text_token_tags = torch.as_tensor(request["text_token_tags"], dtype=torch.long, device="cpu")
 
         self.layout = build_ref2va_packed_sequence(
             text_token_tags,
@@ -292,10 +276,6 @@ class Ref2VATrajectory:
             num_audio_latents,
             self.patch_size,
         )
-        self.indices = {
-            name: getattr(self.layout, name).to(self.device)
-            for name in ("token_tags", "position_ids", "video_indices", "audio_indices", "text_indices")
-        }
         self.num_condition_video_rows = self.layout.num_condition_video_rows
         self.num_condition_audio_rows = self.layout.num_condition_audio_rows
 
@@ -303,7 +283,7 @@ class Ref2VATrajectory:
             patchify_video_latents(
                 self.scheduler.scale_noise(
                     condition.to(self.device),
-                    MINIMAX_H3_KEYFRAME_NOISE_AUG,
+                    self.reference_noise,
                     torch.randn(condition.shape, device=self.device, dtype=torch.float32),
                 ),
                 self.patch_size,
@@ -311,35 +291,11 @@ class Ref2VATrajectory:
             for condition in condition_latents
         ]
 
-        rows_per_frame = (latent_height // self.patch_size[1]) * (latent_width // self.patch_size[2])
-        video_patch_dim = self.latent_channels * math.prod(self.patch_size)
-        video = torch.randn(
-            num_latent_frames * rows_per_frame, video_patch_dim, device=self.device, dtype=torch.float32
-        )
-        audio = torch.randn(num_audio_latents * 2, self.audio_channels, device=self.device, dtype=torch.float32)
-        self.video = torch.cat(condition_rows + [video]) if condition_rows else video
-        self.audio = (
-            torch.cat([rows.to(self.device) for rows in audio_condition_latents] + [audio])
-            if audio_condition_latents
-            else audio
-        )
-        self.index = 0
-
-    def forward_kwargs(self, video_time, audio_time):
-        unique_timesteps, timestep_indices = build_row_timesteps(
-            self.layout,
-            float(video_time),
-            float(audio_time),
-            max(float(video_time), MINIMAX_H3_KEYFRAME_NOISE_AUG),
-            1.0,
-        )
-        return dict(
-            encoder_hidden_states=self.prompt_embeds,
-            timestep=unique_timesteps.to(self.device),
-            timestep_indices=timestep_indices.to(self.device),
-            return_dict=False,
-            **self.indices,
-        )
+        self.init_latents()
+        if condition_rows:
+            self.video = torch.cat(condition_rows + [self.video])
+        if audio_condition_latents:
+            self.audio = torch.cat([rows.to(self.device) for rows in audio_condition_latents] + [self.audio])
 
     def generated(self, video, audio):
         return video[self.num_condition_video_rows :], audio[self.num_condition_audio_rows :]
@@ -354,7 +310,7 @@ logger = get_logger(__name__, log_level="INFO")
 
 
 def log_validation(
-    vae, audio_vae, transformer, scheduler, audio_scheduler, args, accelerator, val_cache, grids, global_step,
+    vae, audio_vae, transformer, scheduler, audio_scheduler, args, accelerator, val_cache, global_step,
 ):
     r"""
     Render every validation cache entry with the student at `--validation_nfe` and save the mp4 (video + audio)
@@ -390,11 +346,11 @@ def log_validation(
         if not assigned:
             return
 
+    pipeline = None
     try:
         with torch.no_grad():
-            logger.info("Running validation... ")
-            _, _, video_steps, audio_steps = grids
-            num_steps = video_steps.shape[0]
+            logger.info("Running validation...")
+            config = {"pdd_num_steps": args.pdd_num_steps, "pdd_block_size": args.pdd_block_size}
             student = accelerator.unwrap_model(transformer)
 
             pipeline = MiniMaxH3Pipeline(
@@ -410,27 +366,12 @@ def log_validation(
             # Avoid `.to()` on an FSDP / DeepSpeed wrapper: it rematerializes FlatParameters on every rank.
             if not sharded:
                 pipeline = pipeline.to(accelerator.device)
-            block_size = num_steps // args.validation_nfe
-
-            def arm(step_index):
-                start = step_index * block_size
-                set_parallel_plan(
-                    student,
-                    pdd_sampling_plan(video_steps, start, block_size).float(),
-                    pdd_sampling_plan(audio_steps, start, block_size).float(),
-                )
-
-            def callback(pipe, step_index, timestep, callback_kwargs):
-                if step_index + 1 < args.validation_nfe:
-                    arm(step_index + 1)
-                return {}
-
             vae.to(accelerator.device)
             audio_vae.to(accelerator.device)
             os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
 
             for index, entry, owner in assigned:
-                arm(0)
+                callback = pdd_step_callback(student, scheduler, audio_scheduler, config, args.validation_nfe)
                 if args.seed is None:
                     generator = None
                 else:
@@ -473,19 +414,15 @@ def log_validation(
                     )
                 del output
 
-            del pipeline
-            gc.collect()
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
-            vae.to(accelerator.device if not args.low_vram else "cpu")
-            audio_vae.to(accelerator.device if not args.low_vram else "cpu")
     except Exception as e:
+        logger.exception(f"Validation failed on rank {accelerator.process_index}: {e}")
+    finally:
+        del pipeline
+        vae.to(accelerator.device if not args.low_vram else "cpu")
+        audio_vae.to(accelerator.device if not args.low_vram else "cpu")
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
-        print(f"Eval error on rank {accelerator.process_index} with info {e}")
-        vae.to(accelerator.device if not args.low_vram else "cpu")
-        audio_vae.to(accelerator.device if not args.low_vram else "cpu")
 
 
 def parse_args():
@@ -816,55 +753,23 @@ def parse_args():
 
 
 def gather_full_state_dict(model, accelerator):
-    r"""Consolidated `state_dict` of a (possibly sharded) model, gathered to rank-0 CPU.
+    """Gather original names on rank zero even with FSDP1 SHARDED_STATE_DICT."""
+    from torch.distributed.fsdp import (FullStateDictConfig, StateDictType,
+                                        FullyShardedDataParallel as FSDP)
 
-    Under `--fsdp_state_dict_type=SHARDED_STATE_DICT`, `accelerator.get_state_dict(..., unwrap=True)` hands back
-    *sharded* tensors, so `pdd_state_dict`'s `.detach().cpu()` only materializes the params of the root wrap
-    unit (the token refiner) and silently drops every separately-wrapped child unit — the `MiniMaxH3TransformerBlock`
-    LoRA and both `PDDParallelHead`s — leaving a 13 MB stub instead of the full ~1.4 GB trainable set. Temporarily
-    switching the FSDP root to `FULL_STATE_DICT` (offloaded to CPU, rank-0 only) reconstructs every original-named
-    param across all wrap units. DeepSpeed ZeRO-3 and DDP already consolidate in `accelerator.get_state_dict`, so
-    they keep using it. Collective: call on every rank; only rank 0 receives a non-empty dict.
-    """
-    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-
-    # `accelerator.get_state_dict(..., unwrap=True)` unwraps the FSDP root and reads `.state_dict()` off the *sharded*
-    # original-param views, so it silently returns only the root wrap unit's tensors (the token refiner) and drops
-    # every separately-wrapped child unit. Detect the FSDP wrapper directly — not via `fsdp_plugin`, which is not
-    # reliably plumbed this far — and gather a FULL_STATE_DICT on the wrapped root instead.
     if isinstance(model, FSDP):
-        from torch.distributed.fsdp import FullStateDictConfig, StateDictType
-        with FSDP.state_dict_type(
-            model,
-            StateDictType.FULL_STATE_DICT,
-            FullStateDictConfig(offload_to_cpu=True, rank0_only=True),
-        ):
-            state_dict = model.state_dict()
-        if accelerator.is_main_process:
-            logger.info(
-                "gather_full_state_dict[FSDP FULL_STATE_DICT]: %d tensors (blocks.*=%d, proj_out*=%d).",
-                len(state_dict),
-                sum("blocks." in key for key in state_dict),
-                sum("proj_out" in key for key in state_dict),
-            )
-        return state_dict
-    state_dict = accelerator.get_state_dict(model, unwrap=True)
-    if accelerator.is_main_process:
-        logger.info(
-            "gather_full_state_dict[get_state_dict fallback]: %d tensors (type(model)=%s).",
-            len(state_dict) if state_dict else 0,
-            type(model).__name__,
-        )
-    return state_dict
+        # CPU shards already reside on the destination device.
+        config = FullStateDictConfig(offload_to_cpu=accelerator.device.type != "cpu", rank0_only=True)
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, config):
+            return model.state_dict()
+    if getattr(accelerator, "is_fsdp2", False):
+        return accelerator.get_lora_state_dict(model)
+    return accelerator.get_state_dict(model, unwrap=True)
 
 
 def save_pdd_weights(path, state_dict):
-    from safetensors.torch import save_file
-    save_file(
-        {name: tensor.detach().contiguous().cpu() for name, tensor in state_dict.items()},
-        path,
-        metadata={"format": "pt"},
-    )
+    tensors = {key: value.contiguous() for key, value in state_dict.items()}
+    save_lora_weights(path, tensors, metadata={"format": "pt"})
 
 
 def dump_pdd_config(args, save_path):
@@ -889,89 +794,48 @@ def save_resume_state(save_path, student, optimizer, lr_scheduler, ema, accelera
         torch.save(accelerator.scaler.state_dict(), os.path.join(save_path, "scaler.pt"))
 
 
-def save_custom_resume_state(save_path, student, optimizer, lr_scheduler, ema, accelerator, args):
-    """Stage the existing PDD training format as part of a checkpoint group."""
-    checkpoint_dir = accelerator.begin_checkpoint_group(save_path)
-
-    def save_state():
-        if accelerator.is_main_process:
-            save_resume_state(checkpoint_dir, student, optimizer, lr_scheduler, ema, accelerator)
-            dump_pdd_config(args, checkpoint_dir)
-
-    try:
-        accelerator.checkpoint.phase(save_state)
-    except BaseException:
-        accelerator.abort_checkpoint_group(save_path)
-        raise
-
-
 def load_resume_state(save_path, student, optimizer, lr_scheduler, ema, trainable_params, accelerator):
-    r"""Load the trainer state written by [`save_resume_state`]. Prefers legacy `pdd_live.safetensors` when present."""
+    """Read compact DDP checkpoints, including pre-rename live weights."""
     from safetensors.torch import load_file
 
     legacy_live = os.path.join(save_path, PDD_LEGACY_LIVE_WEIGHTS_NAME)
-    weights_path = legacy_live if os.path.isfile(legacy_live) else os.path.join(save_path, PDD_WEIGHTS_NAME)
-    state_dict = load_file(weights_path, device="cpu")
-    m, u = student.load_state_dict(state_dict, strict=False)
-    print(f"missing keys: {len(m)}, unexpected keys: {len(u)}")
-    assert len(u) == 0
-    print(f"Loaded {len(state_dict)} PDD tensors from {weights_path}")
+    weights = legacy_live if os.path.isfile(legacy_live) else os.path.join(save_path, PDD_WEIGHTS_NAME)
+    load_pdd_state_dict(student, load_file(weights, device="cpu"))
 
-    device = accelerator.device
-    optimizer_file_pt = os.path.join(save_path, "optimizer.pt")
-    optimizer_file_bin = os.path.join(save_path, "optimizer.bin")
-    optimizer_file_to_load = None
-    if os.path.exists(optimizer_file_pt):
-        optimizer_file_to_load = optimizer_file_pt
-    elif os.path.exists(optimizer_file_bin):
-        optimizer_file_to_load = optimizer_file_bin
-    if optimizer_file_to_load:
-        try:
-            accelerator.print(f"Loading optimizer state from {optimizer_file_to_load}")
-            optimizer.load_state_dict(torch.load(optimizer_file_to_load, map_location=device))
-            accelerator.print("Optimizer state loaded successfully.")
-        except Exception as e:
-            accelerator.print(f"Failed to load optimizer state from {optimizer_file_to_load}: {e}")
+    # A missing or corrupt optimizer must not silently restart at the old global step.
+    for name, component in (("optimizer", optimizer), ("scheduler", lr_scheduler)):
+        path = os.path.join(save_path, f"{name}.pt")
+        if not os.path.isfile(path):
+            path = os.path.join(save_path, f"{name}.bin")
+        component.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
 
-    scheduler_file_pt = os.path.join(save_path, "scheduler.pt")
-    scheduler_file_bin = os.path.join(save_path, "scheduler.bin")
-    scheduler_file_to_load = None
-    if os.path.exists(scheduler_file_pt):
-        scheduler_file_to_load = scheduler_file_pt
-    elif os.path.exists(scheduler_file_bin):
-        scheduler_file_to_load = scheduler_file_bin
-    if scheduler_file_to_load:
-        try:
-            accelerator.print(f"Loading scheduler state from {scheduler_file_to_load}")
-            lr_scheduler.load_state_dict(torch.load(scheduler_file_to_load, map_location=device))
-            accelerator.print("Scheduler state loaded successfully.")
-        except Exception as e:
-            accelerator.print(f"Failed to load scheduler state from {scheduler_file_to_load}: {e}")
+    scaler_path = os.path.join(save_path, "scaler.pt")
+    if accelerator.scaler is not None and os.path.isfile(scaler_path):
+        accelerator.scaler.load_state_dict(torch.load(scaler_path, map_location="cpu", weights_only=True))
 
-    if getattr(accelerator, "scaler", None) is not None:
-        scaler_file = os.path.join(save_path, "scaler.pt")
-        if os.path.exists(scaler_file):
-            try:
-                accelerator.print(f"Loading GradScaler state from {scaler_file}")
-                accelerator.scaler.load_state_dict(torch.load(scaler_file, map_location=device))
-                accelerator.print("GradScaler state loaded successfully.")
-            except Exception as e:
-                accelerator.print(f"Failed to load GradScaler state: {e}")
-
-    if ema is None:
-        return
-    ema_path = os.path.join(save_path, "ema.pt")
-    if os.path.exists(ema_path):
-        try:
-            print(f"Loading EMA state from {ema_path}")
-            ema.load_state_dict(torch.load(ema_path, map_location=accelerator.device, weights_only=False))
+    if ema is not None:
+        path = os.path.join(save_path, "ema.pt")
+        if os.path.isfile(path):
+            ema.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
             ema.to(dtype=torch.float32)
-            print("EMA state loaded successfully.")
-            return
-        except Exception as e:
-            print(f"Failed to load EMA state from {ema_path}: {e}")
-    ema.shadow_params = [parameter.detach().float().clone() for parameter in trainable_params]
-    print(f"No ema.pt under {save_path}; EMA is re-seeded from the loaded weights.")
+        else:
+            ema.shadow_params = [param.detach().float().clone() for param in trainable_params]
+            accelerator.print("No EMA training state, initialized EMA from live weights.")
+
+
+@contextmanager
+def use_ema_weights(ema, parameters):
+    """Use the same EMA snapshot for validation and export without changing the live student."""
+    if ema is None:
+        yield
+        return
+
+    ema.store(parameters)
+    try:
+        ema.copy_to(parameters)
+        yield
+    finally:
+        ema.restore(parameters)
 
 
 def configure_pdd_fsdp1_wrap(model, plugin):
@@ -980,7 +844,7 @@ def configure_pdd_fsdp1_wrap(model, plugin):
 
     plugin.set_auto_wrap_policy(model)
     base_policy = plugin.auto_wrap_policy
-    adapters = {module for module in model.modules() if isinstance(module, PDDLoRALinear)}
+    adapters = {module for module in model.modules() if isinstance(module, LoRALinear)}
     adapter_bases = {module.base for module in adapters}
 
     def policy(module):
@@ -1022,6 +886,9 @@ def main():
             f"`video_sample_size` / `fix_sample_size` ({args.video_sample_height}x{args.video_sample_width}) "
             "must be multiples of 32: the canvas is patched 2x2 into the transformer and its RoPE grid keys off that."
         )
+    if min(args.pdd_num_steps, args.pdd_block_size, args.pdd_max_block_size,
+           args.pdd_num_targets, args.validation_nfe) <= 0:
+        raise ValueError("PDD grid size, block sizes, target count and validation NFE must be positive")
     if args.pdd_num_steps % args.pdd_block_size:
         raise ValueError(
             f"The grid size {args.pdd_num_steps} must be a multiple of the block size {args.pdd_block_size}: the "
@@ -1107,17 +974,7 @@ def main():
         if args.output_dir is not None:
             os.makedirs(args.output_dir, exist_ok=True)
 
-    # For mixed precision training we cast non-trainable weights to half-precision.
-    weight_dtype = torch.float32
-    if accelerator.mixed_precision == "fp16":
-        weight_dtype = torch.float16
-        args.mixed_precision = accelerator.mixed_precision
-    elif accelerator.mixed_precision == "bf16":
-        weight_dtype = torch.bfloat16
-        args.mixed_precision = accelerator.mixed_precision
-    # PDD: the released checkpoint already pins `proj_out` / `audio_proj_out` in float32
-    # (`_keep_in_fp32_modules`), so the parallel heads built from them are float32 master weights over a bfloat16
-    # backbone. The model casts every input to its projection's dtype itself, so the run needs no autocast.
+    # H3 stores the backbone in BF16 and keeps its input/output projections in FP32.
     weight_dtype = torch.bfloat16
 
     # ------------------------------------------------------------------ models
@@ -1184,8 +1041,9 @@ def main():
         text_encoder.requires_grad_(False)
 
     # ------------------------------------------------------------------ LoRA
-    num_adapters = add_pdd_lora(transformer, args.target_name.split(","), args.rank, args.network_alpha)
-    attach_parallel_decoder(transformer, args.pdd_num_steps)
+    num_adapters = prepare_pdd_model(
+        transformer, args.target_name, args.rank, args.network_alpha, args.pdd_num_steps
+    )
     transformer.train()
     # FSDP1 requires a uniform dtype within each flat parameter. Keep adapters
     # in separate FP32 units from their frozen BF16 base layers.
@@ -1217,12 +1075,17 @@ def main():
             from safetensors.torch import load_file
             state_dict = load_file(args.transformer_path)
         else:
-            state_dict = torch.load(args.transformer_path, map_location="cpu")
+            state_dict = torch.load(args.transformer_path, map_location="cpu", weights_only=True)
         state_dict = state_dict["state_dict"] if "state_dict" in state_dict else state_dict
 
-        m, u = transformer.load_state_dict(state_dict, strict=False)
-        print(f"missing keys: {len(m)}, unexpected keys: {len(u)}")
-        assert len(u) == 0
+        if any(key.endswith((".lora_down", ".lora_up")) or (key.endswith("proj_out.weight") and value.ndim == 3)
+               for key, value in state_dict.items()):
+            load_pdd_state_dict(transformer, state_dict)
+        else:
+            missing, unexpected = transformer.load_state_dict(state_dict, strict=False)
+            if unexpected:
+                raise ValueError(f"Unexpected transformer weights: {unexpected[:5]}")
+            logger.info(f"Loaded transformer weights with {len(missing)} missing keys.")
 
     # Function for unwrapping if model was compiled with `torch.compile`.
     def unwrap_model(model):
@@ -1231,44 +1094,22 @@ def main():
         return model
 
     # ------------------------------------------------------------------ save / load hooks
-    # `accelerate` 0.16.0+ supports custom saving hooks. Under FSDP / ZeRO-3 the hook writes
-    # live `pdd.safetensors` from the gathered trainable tensors so DDP `--save_state` resume can reload
-    # the current step; popping `weights` on the DDP path keeps `save_state` from serializing the frozen
-    # backbone. The EMA inference export `pdd_ema.safetensors` is written after `ema.copy_to`.
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = gather_full_state_dict(models[-1], accelerator)
-                if accelerator.is_main_process and accelerate_state_dict is not None:
-                    os.makedirs(output_dir, exist_ok=True)
-                    save_pdd_weights(
-                        os.path.join(output_dir, PDD_WEIGHTS_NAME),
-                        pdd_state_dict(unwrap_model(models[-1]), accelerate_state_dict),
-                    )
-                    dump_pdd_config(args, output_dir)
+    def gather_model_state(model):
+        # ZeRO's FP32 masters belong to the live student. EMA reads the swapped model below.
+        if args.use_deepspeed:
+            return accelerator.get_lora_state_dict(model)
+        return gather_full_state_dict(model, accelerator)
 
-            def load_model_hook(models, input_dir):
-                return
+    def save_lora_state_dict(model, state, output_dir):
+        weights = pdd_state_dict(unwrap_model(model), state)
+        save_pdd_weights(os.path.join(output_dir, PDD_WEIGHTS_NAME), weights)
+        dump_pdd_config(args, output_dir)
 
-        else:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = gather_full_state_dict(models[-1], accelerator)
-                if accelerator.is_main_process and accelerate_state_dict is not None:
-                    os.makedirs(output_dir, exist_ok=True)
-                    save_pdd_weights(
-                        os.path.join(output_dir, PDD_WEIGHTS_NAME),
-                        pdd_state_dict(unwrap_model(models[-1]), accelerate_state_dict),
-                    )
-                    dump_pdd_config(args, output_dir)
-                    if not args.use_deepspeed:
-                        for _ in range(len(weights)):
-                            weights.pop()
-
-            def load_model_hook(models, input_dir):
-                return
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, is_lora=True, sharded=fsdp_stage != 0 or zero_stage == 3,
+        get_state_dict_fn=gather_model_state,
+        save_adapter_fn=save_lora_state_dict,
+    )
 
     if args.gradient_checkpointing:
         transformer.enable_gradient_checkpointing()
@@ -1283,19 +1124,24 @@ def main():
         args.learning_rate = args.learning_rate * lr_scale
         args.lora_learning_rate = args.lora_learning_rate * lr_scale
 
-    head_params, lora_params = [], []
-    for name, parameter in transformer.named_parameters():
-        if not parameter.requires_grad:
-            continue
-        (head_params if "proj_out" in name else lora_params).append(parameter)
-    trainable_params = head_params + lora_params
+    # ------------------------------------------------------------------ optimizer
+    # Keep both parameter groups in their original checkpoint order.
+    heads = (transformer.proj_out, transformer.audio_proj_out)
+    head_params = [param for head in heads for param in head.parameters()]
+    head_ids = {id(param) for param in head_params}
+    lora_params = [param for param in transformer.parameters() if param.requires_grad and id(param) not in head_ids]
     logger.info(
         f"LoRA created: {num_adapters} adapters, {sum(p.numel() for p in lora_params) / 1e6:.2f} M parameters; "
         f"{len(head_params)} parallel head tensors, {sum(p.numel() for p in head_params) / 1e6:.2f} M parameters."
     )
 
-    # ------------------------------------------------------------------ optimizer
-    optimizer = create_optimizer([{'params': head_params, 'lr': args.learning_rate}, {'params': lora_params, 'lr': args.lora_learning_rate}], args)
+    optimizer = create_optimizer(
+        [
+            {"params": head_params, "lr": args.learning_rate},
+            {"params": lora_params, "lr": args.lora_learning_rate},
+        ],
+        args,
+    )
 
     # ------------------------------------------------------------------ data
     # Data-free PDD never reads a target video: each rank carries one trajectory and needs only the conditioning —
@@ -1481,7 +1327,7 @@ def main():
     # `encode_request_on_the_fly`). Every rank builds the full list (exactly like the cache route); `log_validation`
     # shards it at render time.
     val_cache = []
-    if args.val_data_meta:
+    if args.val_data_meta and args.validation_steps > 0:
         if args.enable_preprocess_training:
             val_dataset = ImageVideoSafetensorsDataset(args.val_data_meta, data_root=args.train_data_dir)
             val_cache = [reconstruct_cache_entry(val_dataset[i], args.train_mode) for i in range(len(val_dataset))]
@@ -1550,53 +1396,66 @@ def main():
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
     logger.info(f"  Video / audio loss weights = {args.video_loss_weight} / {args.audio_loss_weight}")
 
-    global_step = 0
-
-    # Potentially load in the weights and states from a previous save
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = os.path.basename(args.resume_from_checkpoint)
+    def load_training_state(path):
+        # Native distributed checkpoints include the optimizer shards and rank-local EMA.
+        native_state = (
+            args.use_fsdp or args.use_deepspeed
+            or os.path.isfile(os.path.join(path, "training_trainable_model_0.safetensors"))
+            or (os.path.isfile(os.path.join(path, "optimizer.bin")) and not os.path.isfile(os.path.join(path, "optimizer.pt")))
+        )
+        if native_state:
+            accelerator.load_state(path)
+            if ema is not None and not ema_checkpoint["loaded"]:
+                ema.shadow_params = [param.detach().float().clone() for param in trainable_params]
+                accelerator.print("No EMA training state, initialized EMA from live weights.")
         else:
-            # Get the most recent checkpoint
-            dirs = os.listdir(args.output_dir) if os.path.isdir(args.output_dir) else []
-            dirs = [d for d in dirs if d.startswith("checkpoint")]
-            dirs = sorted(dirs, key=lambda x: int(x.split("-")[1]))
-            path = dirs[-1] if len(dirs) > 0 else None
+            load_resume_state(path, student, optimizer, lr_scheduler, ema, trainable_params, accelerator)
 
-        if path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(path.split("-")[1])
+    def save_training_state(step):
+        defer_checkpoint_cleanup(accelerator, args)
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
-            initial_global_step = global_step
-
-            if args.resume_from_checkpoint != "latest" and os.path.isdir(args.resume_from_checkpoint):
-                checkpoint_folder_path = args.resume_from_checkpoint
+        save_path = os.path.join(args.output_dir, f"checkpoint-{step}")
+        accelerator.videox_checkpoint_grouped = True
+        try:
+            if args.use_fsdp or args.use_deepspeed or args.save_state:
+                save_checkpoint(accelerator, args, step)
             else:
-                checkpoint_folder_path = os.path.join(args.output_dir, path)
-            native_checkpoint = (
-                args.use_fsdp or args.use_deepspeed
-                or os.path.isfile(os.path.join(checkpoint_folder_path, "optimizer.bin"))
-                or os.path.isfile(os.path.join(checkpoint_folder_path, "training_trainable_model_0.safetensors"))
-            )
-            if native_checkpoint:
-                accelerator.load_state(checkpoint_folder_path)
-                if ema is not None and not ema_checkpoint["loaded"]:
-                    ema.shadow_params = [parameter.detach().float().clone() for parameter in trainable_params]
-                    accelerator.print("No saved EMA training state; initialized EMA from the restored live weights.")
-            else:
-                load_resume_state(
-                    checkpoint_folder_path, student, optimizer, lr_scheduler, ema, trainable_params, accelerator
-                )
-            print(f"Resumed training from {checkpoint_folder_path} at step {global_step}.")
-    else:
-        initial_global_step = 0
+                directory = accelerator.begin_checkpoint_group(save_path)
+
+                def save_live():
+                    if accelerator.is_main_process:
+                        save_resume_state(directory, student, optimizer, lr_scheduler, ema, accelerator)
+                        dump_pdd_config(args, directory)
+
+                accelerator.checkpoint.phase(save_live)
+
+            if ema is not None:
+                directory = accelerator.checkpoint_staging_path(save_path)
+                with use_ema_weights(ema, trainable_params):
+                    state = gather_full_state_dict(transformer, accelerator)
+
+                    def save_ema():
+                        if accelerator.is_main_process:
+                            weights = pdd_state_dict(student, state)
+                            save_pdd_weights(os.path.join(directory, PDD_EMA_WEIGHTS_NAME), weights)
+
+                    accelerator.checkpoint.phase(save_ema)
+
+            accelerator.finish_checkpoint_removals(save_path)
+        except BaseException:
+            accelerator.abort_checkpoint_group(save_path)
+            accelerator.__dict__.pop("videox_checkpoint_grouped", None)
+            raise
+        accelerator.wait_for_everyone()
+        logger.info(f"Saved state to {save_path}")
+
+    global_step, _ = resume_from_checkpoint(
+        accelerator, args, num_update_steps_per_epoch, load_state_fn=load_training_state
+    )
+    initial_global_step = global_step
 
     if ema is not None:
         ema.to(device)
@@ -1649,21 +1508,24 @@ def main():
 
             video_loss = video_output.new_zeros(())
             audio_loss = audio_output.new_zeros(())
-            for position, target in enumerate(targets):
-                # The teacher's mean velocity is estimated on the student's own intra-block state (on-policy), and
-                # the state is a constant of the loss (eq. 11's stop-gradient). Conditioning rows are put back in
-                # front of the generated tail on ref2va; fl2va has no conditioning rows.
-                state_video, state_audio = trajectory.with_generated(
-                    state_video_tail + video_output[:, 2 * position].detach(),
-                    state_audio_tail + audio_output[:, 2 * position].detach(),
-                )
-                with pdd_teacher_mode(student), torch.no_grad():
-                    target_video, target_audio = pdd_teacher_mean_velocity(
-                        transformer, trajectory.forward_kwargs, state_video, state_audio, target, grids, args.pdd_solver
+
+            with pdd_teacher_mode(student):
+                for position, target in enumerate(targets):
+                    # The teacher's mean velocity is estimated on the student's own intra-block state (on-policy), and
+                    # the state is a constant of the loss (eq. 11's stop-gradient). Conditioning rows are put back in
+                    # front of the generated tail on ref2va; fl2va has no conditioning rows.
+                    state_video, state_audio = trajectory.with_generated(
+                        state_video_tail + video_output[:, 2 * position].detach(),
+                        state_audio_tail + audio_output[:, 2 * position].detach(),
                     )
-                target_video, target_audio = trajectory.generated(target_video, target_audio)
-                video_loss = video_loss + F.mse_loss(video_output[:, 2 * position + 1].float(), target_video)
-                audio_loss = audio_loss + F.mse_loss(audio_output[:, 2 * position + 1].float(), target_audio)
+                    with torch.no_grad():
+                        target_video, target_audio = pdd_teacher_mean_velocity(
+                            transformer, trajectory.forward_kwargs, state_video, state_audio, target, grids, args.pdd_solver
+                        )
+                    target_video, target_audio = trajectory.generated(target_video, target_audio)
+                    video_loss = video_loss + compute_mse_loss(video_output[:, 2 * position + 1].float(), target_video)
+                    audio_loss = audio_loss + compute_mse_loss(audio_output[:, 2 * position + 1].float(), target_audio)
+
             video_loss = video_loss / len(targets)
             audio_loss = audio_loss / len(targets)
             loss = args.video_loss_weight * video_loss + args.audio_loss_weight * audio_loss
@@ -1687,7 +1549,11 @@ def main():
                     args.abnormal_norm_clip_start,
                     global_step,
                 )
-                accelerator.clip_grad_norm_(trainable_params, max_grad_norm)
+                if fsdp_plugin is not None and not getattr(accelerator, "is_fsdp2", False):
+                    accelerator.unscale_gradients()
+                    transformer.clip_grad_norm_(max_grad_norm)
+                else:
+                    accelerator.clip_grad_norm_(trainable_params, max_grad_norm)
             optimizer.step()
             lr_scheduler.step()
             optimizer.zero_grad(set_to_none=True)
@@ -1722,140 +1588,28 @@ def main():
             train_audio_loss = 0.0
             step_started = time.time()
 
-            if global_step % args.checkpointing_steps == 0:
-                accelerator.videox_checkpoint_grouped = True
+            if args.checkpointing_steps > 0 and global_step % args.checkpointing_steps == 0:
                 with progress_bar.paused():
-                    if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
+                    save_training_state(global_step)
 
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                )
-                                logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                for removing_checkpoint in removing_checkpoints:
-                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                    accelerator.defer_checkpoint_removal(removing_checkpoint)
-                        gc.collect()
-                        torch.cuda.empty_cache()
-                        torch.cuda.ipc_collect()
-                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-                        if args.use_deepspeed or args.use_fsdp or args.save_state:
-                            accelerator.save_state(save_path)
-                        else:
-                            save_custom_resume_state(save_path, student, optimizer, lr_scheduler, ema, accelerator, args)
-
-                    if ema is not None:
-                        ema.store(trainable_params)
-                        ema.copy_to(trainable_params)
-                        checkpoint_dir = accelerator.checkpoint_staging_path(
-                            os.path.join(args.output_dir, f"checkpoint-{global_step}")
-                        )
-                        state_dict = (gather_full_state_dict(transformer, accelerator)
-                                      if args.use_deepspeed or args.use_fsdp else None)
-
-                        def save_ema_checkpoint():
-                            if not accelerator.is_main_process:
-                                return
-                            if args.use_deepspeed or args.use_fsdp:
-                                if state_dict is not None:
-                                    save_pdd_weights(
-                                        os.path.join(checkpoint_dir, PDD_EMA_WEIGHTS_NAME),
-                                        pdd_state_dict(unwrap_model(transformer), state_dict),
-                                    )
-                                    dump_pdd_config(args, checkpoint_dir)
-                            else:
-                                save_pdd_weights(
-                                    os.path.join(checkpoint_dir, PDD_EMA_WEIGHTS_NAME),
-                                    pdd_state_dict(unwrap_model(transformer)),
-                                )
-
-                        try:
-                            accelerator.checkpoint.phase(save_ema_checkpoint)
-                        except BaseException:
-                            accelerator.abort_checkpoint_group(save_path)
-                            raise
-                        finally:
-                            ema.restore(trainable_params)
-                    accelerator.finish_checkpoint_removals(os.path.join(args.output_dir, f"checkpoint-{global_step}"))
-                    if accelerator.is_main_process:
-                        logger.info(f"Saved state to {os.path.join(args.output_dir, f'checkpoint-{global_step}')}")
-                    accelerator.wait_for_everyone()
-
-            if global_step % args.validation_steps == 0 and val_cache:
-                with progress_bar.paused():
-                    if ema is not None:
-                        ema.store(trainable_params)
-                        ema.copy_to(trainable_params)
+            if val_cache and args.validation_steps > 0 and global_step % args.validation_steps == 0:
+                with progress_bar.paused(), use_ema_weights(ema, trainable_params):
                     accelerator.wait_for_everyone()
                     log_validation(
                         vae, audio_vae, transformer, scheduler, audio_scheduler, args, accelerator,
-                        val_cache, grids, global_step,
+                        val_cache, global_step,
                     )
                     accelerator.wait_for_everyone()
-                    if ema is not None:
-                        ema.restore(trainable_params)
                     step_started = time.time()
 
         logs = {"step_loss": loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
         progress_bar.set_postfix(**logs)
 
-    # Close the bar before the end-of-run checkpoint: tqdm keeps redrawing a live bar whenever
-    # something else writes to the console. PauseAwareTqdm.close() rebases the closing line onto
-    # the smoothed rate, so the worker warm-up and the first dataloader fetch do not dilute it.
     progress_bar.close()
-
-    # Create the pipeline using the trained modules and save it.
     accelerator.wait_for_everyone()
-    if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
-        gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.ipc_collect()
-        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        if args.use_deepspeed or args.use_fsdp or args.save_state:
-            accelerator.videox_checkpoint_grouped = True
-            accelerator.save_state(save_path)
-        else:
-            save_custom_resume_state(save_path, student, optimizer, lr_scheduler, ema, accelerator, args)
-        checkpoint_dir = accelerator.checkpoint_staging_path(save_path)
-        if ema is not None:
-            ema.copy_to(trainable_params)
-            state_dict = (gather_full_state_dict(transformer, accelerator)
-                          if args.use_deepspeed or args.use_fsdp else None)
-
-            def save_ema_checkpoint():
-                if not accelerator.is_main_process:
-                    return
-                if args.use_deepspeed or args.use_fsdp:
-                    if state_dict is not None:
-                        save_pdd_weights(
-                            os.path.join(checkpoint_dir, PDD_EMA_WEIGHTS_NAME),
-                            pdd_state_dict(unwrap_model(transformer), state_dict),
-                        )
-                        dump_pdd_config(args, checkpoint_dir)
-                else:
-                    save_pdd_weights(
-                        os.path.join(checkpoint_dir, PDD_EMA_WEIGHTS_NAME),
-                        pdd_state_dict(unwrap_model(transformer)),
-                    )
-
-            try:
-                accelerator.checkpoint.phase(save_ema_checkpoint)
-            except BaseException:
-                accelerator.abort_checkpoint_group(save_path)
-                raise
-        accelerator.finish_checkpoint_removals(save_path)
-        if accelerator.is_main_process:
-            logger.info(f"Saved state to {save_path}")
+    saved = args.checkpointing_steps > 0 and global_step % args.checkpointing_steps == 0
+    if global_step > initial_global_step and not saved:
+        save_training_state(global_step)
     accelerator.end_training()
 
 

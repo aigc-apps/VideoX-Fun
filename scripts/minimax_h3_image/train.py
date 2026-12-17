@@ -21,7 +21,6 @@ import gc
 import logging
 import math
 import os
-import pickle
 import random
 import sys
 import warnings
@@ -31,7 +30,6 @@ import accelerate
 import diffusers
 import numpy as np
 import torch
-import torch.nn.functional as F
 import torch.utils.checkpoint
 import transformers
 from accelerate import Accelerator
@@ -44,10 +42,8 @@ from diffusers.training_utils import (EMAModel,
                                       compute_density_for_timestep_sampling,
                                       compute_loss_weighting_for_sd3)
 from diffusers.utils.torch_utils import is_compiled_module
-from packaging import version
 from PIL import Image
 from torch.utils.tensorboard import SummaryWriter
-from torchvision import transforms
 from transformers.utils import ContextManagers
 
 import datasets
@@ -60,7 +56,8 @@ for project_root in project_roots:
 from videox_fun.data import (ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageEditDataset, ImageVideoDataset,
-                             RandomSampler, get_closest_ratio)
+                             RandomSampler, get_sample_transform,
+                             get_image_sample_size, to_pixel_values)
 from videox_fun.models import (AutoencoderKLMiniMaxH3Image,
                                MiniMaxH3ImageTransformer2DModel,
                                Qwen2TokenizerFast,
@@ -76,19 +73,22 @@ from videox_fun.pipeline.pipeline_minimax_h3 import (
 from videox_fun.pipeline.pipeline_minimax_h3_image import \
     build_image_packed_sequence
 from videox_fun.utils import (FSDPEMA, MiniMaxH3Scheduler, PauseAwareTqdm,
+                              defer_checkpoint_cleanup,
+                              compute_flow_matching_loss,
                               add_training_precision_args,
                               build_trainable_optimizer_groups,
-                              checkpoint_phase,
+                              clip_gradients,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_optimizer,
                               get_image, initialize_training_seed,
-                              load_training_generator_state,
                               move_adamw_moments,
                               parse_trainable_module_learning_rates,
                               preserve_validation_rng,
-                              resolve_resume_checkpoint,
                               restore_checkpoint_sampler_seed,
-                              save_training_generator_state)
+                              register_checkpoint_hooks,
+                              save_checkpoint,
+                              resume_with_generator,
+                              save_sanity_check)
 
 # Silences diffusers' `randn_tensor` notice about CPU generators producing CUDA tensors (the tensor is created
 # on CPU and moved to GPU; harmless, only a marginal speed note).
@@ -109,14 +109,6 @@ def component_folder(root, *names):
             return folder
     raise FileNotFoundError(f"None of {names} was found under {root}.")
 
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
 
 
 logger = get_logger(__name__, log_level="INFO")
@@ -784,107 +776,17 @@ def main():
     # `accelerate` 0.16.0+ supports custom saving hooks; the full transformer is serialized in the diffusers
     # layout (`transformer/`) so that `predict_t2i.py` loads it back with `--transformer_path` pointing at that
     # folder, with no hand-rolled key mapping.
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-        if fsdp_stage != 0 or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                # Accelerate does not save independent torch.Generator objects.
-                checkpoint_phase(lambda: save_training_generator_state(
-                    os.path.join(output_dir, f"train_generator_state_{accelerator.process_index}.pt"),
-                    train_generator, args.seed,
-                ))
-                if getattr(accelerator, "is_fsdp2", False):
-                    # `accelerator.get_state_dict` gathers the FSDP2 full state dict on the GPU, which OOMs on a
-                    # model this large at steady-state occupancy; offload the gather straight to CPU instead.
-                    from torch.distributed.checkpoint.state_dict import (
-                        StateDictOptions, get_model_state_dict)
-                    accelerate_state_dict = get_model_state_dict(
-                        models[-1], options=StateDictOptions(full_state_dict=True, cpu_offload=True)
-                    )
-                else:
-                    accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-
-                    save_directory = os.path.join(output_dir, "transformer")
-                    os.makedirs(save_directory, exist_ok=True)
-                    safetensor_save_path = os.path.join(save_directory, f"diffusion_pytorch_model.safetensors")
-                    # MiniMax-H3 ships a mixed-precision checkpoint, and the modules the model pins in float32
-                    # (`_keep_in_fp32_modules`: the patch projection, the timestep MLP, the rope and the output
-                    # heads) have to stay float32 here — casting them to `weight_dtype` would quantize exactly the
-                    # weights whose precision the released model depends on.
-                    fp32_patterns = MiniMaxH3ImageTransformer2DModel._keep_in_fp32_modules
-                    accelerate_state_dict = {
-                        k: v.to(dtype=torch.float32 if any(p in k for p in fp32_patterns) else weight_dtype)
-                        for k, v in accelerate_state_dict.items()
-                    }
-                    save_file(accelerate_state_dict, safetensor_save_path, metadata={"format": "pt"})
-                    accelerator.unwrap_model(models[-1]).save_config(save_directory)
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([0, global_step // num_update_steps_per_epoch], file)
-                if args.use_ema:
-                    # Every rank joins the FULL_STATE_DICT all-gather inside.
-                    ema_directory = os.path.join(output_dir, "transformer_ema")
-                    ema_transformer.save_pretrained(ema_directory)
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_transformer.load_pretrained(os.path.join(input_dir, "transformer_ema"))
-
-        else:
-            # create custom saving & loading hooks so that `accelerator.save_state(...)` serializes in a nice format
-            def save_model_hook(models, weights, output_dir):
-                checkpoint_phase(lambda: save_training_generator_state(
-                    os.path.join(output_dir, f"train_generator_state_{accelerator.process_index}.pt"),
-                    train_generator, args.seed,
-                ))
-                if accelerator.is_main_process:
-                    if args.use_ema:
-                        ema_directory = os.path.join(output_dir, "transformer_ema")
-                        ema_transformer.save_pretrained(ema_directory)
-
-                    save_directory = os.path.join(output_dir, "transformer")
-                    accelerator.unwrap_model(models[0]).save_pretrained(save_directory)
-
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([0, global_step // num_update_steps_per_epoch], file)
-                if not args.use_deepspeed and weights:
-                    weights.pop()
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_path = os.path.join(input_dir, "transformer_ema")
-                    ema_config = MiniMaxH3ImageTransformer2DModel.load_config(ema_path)
-                    ema_kwargs = {key: ema_config[key] for key in ema_transformer.state_dict()
-                                  if key != "shadow_params" and key in ema_config}
-                    load_model = MiniMaxH3ImageTransformer2DModel.from_pretrained(
-                        input_dir, subfolder="transformer_ema",
-                        low_cpu_mem_usage=True, output_head_type=args.output_head_type,
-                    )
-                    load_model = EMAModel(load_model.parameters(), model_cls=MiniMaxH3ImageTransformer2DModel, model_config=load_model.config)
-                    load_model.load_state_dict(ema_kwargs)
-
-                    ema_transformer.load_state_dict(load_model.state_dict())
-                    ema_transformer.to(accelerator.device)
-                    del load_model
-
-                for i in range(len(models)):
-                    # pop models so that they are not loaded again
-                    model = accelerator.unwrap_model(models.pop())
-
-                    # load diffusers style into model
-                    load_model = MiniMaxH3ImageTransformer2DModel.from_pretrained(
-                        input_dir, subfolder="transformer",
-                        low_cpu_mem_usage=True, output_head_type=args.output_head_type,
-                    )
-                    model.register_to_config(**load_model.config)
-
-                    model.load_state_dict(load_model.state_dict())
-                    del load_model
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args,
+        get_progress=lambda: (0, global_step // num_update_steps_per_epoch, None),
+        get_train_generator=lambda: train_generator,
+        sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
+        model_cls=MiniMaxH3ImageTransformer2DModel,
+        ema_model=ema_transformer if args.use_ema else None,
+        save_config=True,
+        load_kwargs={"low_cpu_mem_usage": True, "output_head_type": args.output_head_type},
+        ema_kwargs={"output_head_type": args.output_head_type},
+    )
 
     if args.gradient_checkpointing:
         transformer.enable_gradient_checkpointing()
@@ -950,71 +852,26 @@ def main():
     )
 
     def collate_fn(examples):
-        def get_random_downsample_ratio(sample_size, image_ratio=[]):
-            def _create_special_list(length):
-                if length == 1:
-                    return [1.0]
-                first_element = 0.90
-                remaining_sum = 1.0 - first_element
-                return [first_element] + [remaining_sum / (length - 1)] * (length - 1)
+        closest_size = get_image_sample_size(
+            examples,
+            args.image_sample_size,
+            random_hw_adapt=args.random_hw_adapt,
+            fixed_size=args.fix_sample_size,
+            multiple=canvas_multiple if args.fix_sample_size is None else 1,
+        )
 
-            if sample_size >= 1536:
-                number_list = [1, 1.25, 1.5, 2, 2.5, 3] + image_ratio
-            elif sample_size >= 1024:
-                number_list = [1, 1.25, 1.5, 2] + image_ratio
-            elif sample_size >= 768:
-                number_list = [1, 1.25, 1.5] + image_ratio
-            else:
-                number_list = [1] + image_ratio
+        new_examples         = {"pixel_values": []}
+        new_examples["text"] = [example["text"] for example in examples]
 
-            number_list_prob = np.array(_create_special_list(len(number_list)))
-            return np.random.choice(number_list, p=number_list_prob)
-
-        # Create new output
-        new_examples                 = {}
-        new_examples["pixel_values"] = []
-        new_examples["text"]         = []
-        new_examples["source_pixel_values"] = []
-
-        # Get downsample ratio in image
-        pixel_value = examples[0]["pixel_values"]
-        f, h, w, c  = np.shape(pixel_value)
-
-        random_downsample_ratio = 1 if not args.random_hw_adapt else get_random_downsample_ratio(args.image_sample_size)
-        aspect_ratio_sample_size = {key : [x / 512 * args.image_sample_size / random_downsample_ratio for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
-
-        if args.fix_sample_size is not None:
-            closest_size = args.fix_sample_size
-        else:
-            closest_size, _ = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
-            # The canvas has to survive the VAE's 16x compression and still hold whole 2x2 patches.
-            closest_size = [int(x / canvas_multiple) * canvas_multiple for x in closest_size]
+        transform = get_sample_transform(closest_size, examples[0]["pixel_values"].shape[1:3], normalize=False)
 
         for example in examples:
-            # To 0~1
-            pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
-            pixel_values = pixel_values / 255.
+            pixel_values = transform(to_pixel_values(example["pixel_values"]))
+            new_examples["pixel_values"].append(pixel_values)
 
-            # Get adapt hw for resize. No `Normalize` here: MiniMax-H3's encoder is fed [0, 1] pixels and applies
-            # its own ImageNet mean / std, unlike the [0.5, 0.5] image families.
-            closest_size = list(map(lambda x: int(x), closest_size))
-            if closest_size[0] / h > closest_size[1] / w:
-                resize_size = closest_size[0], int(w * closest_size[0] / h)
-            else:
-                resize_size = int(h * closest_size[1] / w), closest_size[1]
+        new_examples["pixel_values"]        = torch.stack(new_examples["pixel_values"])
+        new_examples["source_pixel_values"] = [ex.get("source_pixel_values", []) for ex in examples]
 
-            transform = transforms.Compose([
-                transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),
-                transforms.CenterCrop(closest_size),
-            ])
-
-            new_examples["pixel_values"].append(transform(pixel_values))
-            new_examples["text"].append(example["text"])
-            # The references keep their own resolution, so they pass through as the uint8 arrays the dataset read.
-            new_examples["source_pixel_values"].append(example.get("source_pixel_values", []))
-
-        # Limit the number of frames to the same (an image is one frame, so the batch stacks directly)
-        new_examples["pixel_values"] = torch.stack([example for example in new_examples["pixel_values"]])
         return new_examples
 
     # DataLoaders creation:
@@ -1149,56 +1006,17 @@ def main():
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
     logger.info(f"  Train mode = {args.train_mode}, canvas = {args.image_sample_size}, sigma shift = {args.sigma_shift}")
 
-    global_step = 0
     last_checkpoint_step = None
-    first_epoch = 0
-    resume_batches = 0
-
-    # Potentially load in the weights and states from a previous save
+    global_step, first_epoch, resume_batches = resume_with_generator(
+        accelerator, args, train_dataloader, batch_sampler.sampler, train_generator, num_update_steps_per_epoch,
+    )
+    initial_global_step = global_step
     if args.resume_from_checkpoint:
-        checkpoint_step, checkpoint_folder_path = resolve_resume_checkpoint(
-            args.resume_from_checkpoint, args.output_dir, save_state=True
-        )
-
-        if checkpoint_folder_path is None:
-            accelerator.print(
-                f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run."
-            )
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            path = os.path.basename(checkpoint_folder_path)
-            global_step = checkpoint_step
-
-            initial_global_step = global_step
-            first_epoch, updates_in_epoch = divmod(global_step, num_update_steps_per_epoch)
-            resume_batches = updates_in_epoch * args.gradient_accumulation_steps
-            if resume_batches >= len(train_dataloader):
-                raise ValueError("Resume batch offset is inconsistent with the current dataloader.")
-            print(f"Resume at step {global_step}, epoch {first_epoch}, skipping {resume_batches} batches.")
-
-            accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(checkpoint_folder_path)
-            # Prefetch advances the sampler beyond the batches actually used.
-            # Rebuild this epoch's shuffle and skip the consumed batches instead.
-            batch_sampler.sampler._pos_start = 0
-            generator_path = os.path.join(
-                checkpoint_folder_path, f"train_generator_state_{accelerator.process_index}.pt"
-            )
-            if os.path.isfile(generator_path):
-                train_generator.set_state(load_training_generator_state(generator_path)["noise_rng_state"])
-            else:
-                # Older full-training checkpoints cannot recover their old stream.
-                seed = int(args.seed if args.seed is not None else train_generator.initial_seed())
-                train_generator.manual_seed((seed + 10_000_019 * global_step + accelerator.process_index) % (2**63))
-                logger.warning("Checkpoint lacks the independent training-noise RNG; using a fresh rank-specific stream.")
-            # Older optimizer states can restore foreach=None; keep the low-VRAM policy on resume.
-            configure_low_vram_adamw(optimizer)
-            if offload_optimizer_moments:
-                move_adamw_moments(optimizer, to_cpu=True)
-                torch.cuda.empty_cache()
-    else:
-        initial_global_step = 0
+        # Older optimizer states can restore foreach=None; keep the low-VRAM policy on resume.
+        configure_low_vram_adamw(optimizer)
+        if offload_optimizer_moments:
+            move_adamw_moments(optimizer, to_cpu=True)
+            torch.cuda.empty_cache()
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
@@ -1224,14 +1042,8 @@ def main():
                             if epoch == first_epoch and resume_batches else train_dataloader)
         for step, batch in enumerate(epoch_dataloader):
             # Sanity check: save the first batch so a glance at output_dir/sanity_check confirms the data pipe.
-            if epoch == first_epoch and step == 0:
-                os.makedirs(os.path.join(args.output_dir, "sanity_check"), exist_ok=True)
-                for idx, (pixel_value, text) in enumerate(zip(batch["pixel_values"].cpu(), batch["text"])):
-                    pixel_value = pixel_value[0].permute(1, 2, 0).numpy()
-                    gif_name = "-".join(text.replace("/", "").split()[:10]) if text else f"{global_step}-{idx}"
-                    Image.fromarray((pixel_value * 255).clip(0, 255).astype(np.uint8)).save(
-                        f"{args.output_dir}/sanity_check/{gif_name[:10]}.png"
-                    )
+            if accelerator.is_main_process and epoch == first_epoch and step == 0:
+                save_sanity_check(batch, args.output_dir, global_step, extension="png")
 
             with accelerator.accumulate(transformer):
                 # Batch-level training (bs=1): the packed-sequence layout (text tokens + reference rows + image rows)
@@ -1388,7 +1200,7 @@ def main():
 
                 # 6. MSE on the generated rows alone, in float32: the conditioning rows are re-imposed by
                 # construction and never supervised.
-                loss = F.mse_loss(image_output[0, num_condition_rows:].float(), target_rows.float(), reduction="mean")
+                loss = compute_flow_matching_loss(image_output[0, num_condition_rows:], target_rows)
                 if args.weighting_scheme in ("sigma_sqrt", "cosmap"):
                     loss_sigma = shifted
                     if args.weighting_scheme == "sigma_sqrt":
@@ -1405,38 +1217,25 @@ def main():
                 # Backpropagate
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    if not args.use_deepspeed and not args.use_fsdp:
-                        trainable_params_grads = [p.grad for p in trainable_params if p.grad is not None]
-                        trainable_params_total_norm = torch.norm(torch.stack([torch.norm(g.detach(), 2) for g in trainable_params_grads]), 2)
-                        max_grad_norm = linear_decay(args.max_grad_norm * args.initial_grad_norm_ratio, args.max_grad_norm, args.abnormal_norm_clip_start, global_step)
-                        if trainable_params_total_norm / max_grad_norm > 5 and global_step > args.abnormal_norm_clip_start:
-                            actual_max_grad_norm = max_grad_norm / min((trainable_params_total_norm / max_grad_norm), 10)
-                        else:
-                            actual_max_grad_norm = max_grad_norm
-                    else:
-                        actual_max_grad_norm = args.max_grad_norm
-
-                    if not args.use_deepspeed and not args.use_fsdp and args.report_model_info and accelerator.is_main_process:
-                        if trainable_params_total_norm > 1 and global_step > args.abnormal_norm_clip_start:
-                            for name, param in transformer.named_parameters():
-                                if param.requires_grad:
-                                    writer.add_scalar(f'gradients/before_clip_norm/{name}', param.grad.norm(), global_step=global_step)
-
                     if getattr(accelerator, "is_fsdp2", False):
                         # `accelerator.clip_grad_norm_` compares the passed parameters against `model.parameters()`
                         # with `==`, which dispatches `aten.eq` on the FSDP2 DTensor parameters and crashes; the
                         # FSDP2 branch of that check would call the same vanilla clip anyway.
-                        norm_sum = torch.nn.utils.clip_grad_norm_(trainable_params, actual_max_grad_norm)
+                        torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
                     elif fsdp_plugin is not None:
                         # Only the root FSDP wrapper can reconstruct the global
                         # norm from its sharded trainable gradients.
                         accelerator.unscale_gradients()
-                        norm_sum = transformer.clip_grad_norm_(actual_max_grad_norm)
+                        transformer.clip_grad_norm_(args.max_grad_norm)
+                    elif args.use_deepspeed or args.use_fsdp:
+                        accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
                     else:
-                        norm_sum = accelerator.clip_grad_norm_(trainable_params, actual_max_grad_norm)
-                    if not args.use_deepspeed and not args.use_fsdp and args.report_model_info and accelerator.is_main_process:
-                        writer.add_scalar(f'gradients/norm_sum', norm_sum, global_step=global_step)
-                        writer.add_scalar(f'gradients/actual_max_grad_norm', actual_max_grad_norm, global_step=global_step)
+                        clip_gradients(
+                            accelerator, trainable_params, args.max_grad_norm, global_step,
+                            initial_grad_norm_ratio=args.initial_grad_norm_ratio,
+                            abnormal_norm_clip_start=args.abnormal_norm_clip_start,
+                            model=transformer, writer=writer if accelerator.is_main_process and args.report_model_info else None,
+                        )
                 if offload_optimizer_moments and accelerator.sync_gradients:
                     move_adamw_moments(optimizer, to_cpu=False)
                 optimizer.step()
@@ -1461,27 +1260,7 @@ def main():
 
                 if global_step % args.checkpointing_steps == 0:
                     if accelerator.is_main_process or accelerator.num_processes > 1:
-                        # _before_ saving state, check if this save would set us over the `checkpoints_total_limit`
-                        if args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint-")
-                                           and d[len("checkpoint-"):].isdigit()
-                                           and os.path.isdir(os.path.join(args.output_dir, d))]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-
-                            # before we save the new checkpoint, we need to have at _most_ `checkpoints_total_limit - 1` checkpoints
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-
-                                logger.info(
-                                    f"{len(checkpoints)} checkpoints already exist, scheduling {len(removing_checkpoints)} for cleanup after save"
-                                )
-                                logger.info(f"scheduling checkpoint cleanup: {', '.join(removing_checkpoints)}")
-
-                                for removing_checkpoint in removing_checkpoints:
-                                    removing_checkpoint = os.path.join(args.output_dir, removing_checkpoint)
-                                    accelerator.defer_checkpoint_removal(removing_checkpoint)
+                        defer_checkpoint_cleanup(accelerator, args)
 
                         gc.collect()
                         torch.cuda.empty_cache()
@@ -1496,7 +1275,7 @@ def main():
                             if offload_optimizer_moments:
                                 move_adamw_moments(optimizer, to_cpu=False)
                             try:
-                                accelerator.save_state(save_path)
+                                save_checkpoint(accelerator, args, global_step)
                                 accelerator.wait_for_everyone()
                             finally:
                                 if offload_optimizer_moments:
@@ -1559,7 +1338,7 @@ def main():
         save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
         if offload_optimizer_moments:
             move_adamw_moments(optimizer, to_cpu=False)
-        accelerator.save_state(save_path)
+        save_checkpoint(accelerator, args, global_step)
         accelerator.wait_for_everyone()
         logger.info(f"Saved state to {save_path}")
 

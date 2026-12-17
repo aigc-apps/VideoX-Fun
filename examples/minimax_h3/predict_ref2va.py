@@ -14,6 +14,8 @@ from videox_fun.models import (AutoencoderKLMiniMaxH3,
                                MiniMaxH3Transformer3DModel, Qwen2TokenizerFast,
                                Qwen3VLForConditionalGeneration,
                                Qwen3VLProcessor)
+from videox_fun.models.minimax_h3_pdd import (pdd_step_callback,
+                                              prepare_pdd_inference)
 from videox_fun.pipeline import (MiniMaxH3AudioReference,
                                  MiniMaxH3ImageReference, MiniMaxH3Pipeline,
                                  MiniMaxH3VideoReference)
@@ -143,15 +145,10 @@ if transformer_path is not None:
             "checkpoint belongs in `lora_path`, not `transformer_path`."
         )
 
-pdd_config = None
-if pdd_lora_path is not None:
-    if lora_path is not None:
-        raise ValueError("`lora_path` and `pdd_lora_path` cannot be used together.")
-    from videox_fun.models.minimax_h3_pdd import (load_pdd_lora,
-                                                  pdd_num_inference_steps,
-                                                  pdd_step_callback)
-    pdd_config = load_pdd_lora(transformer, pdd_lora_path)
-    num_inference_steps = pdd_num_inference_steps(pdd_config, num_inference_steps, teacher_default=50)
+pdd_config, num_inference_steps = prepare_pdd_inference(
+    transformer, pdd_lora_path, lora_path, num_inference_steps,
+    teacher_default=50, merge="qfloat8" in GPU_memory_mode,
+)
 
 # Video VAE. The released weights are float32 and the decode runs under float16 autocast, so the VAE is not
 # downcast even when the rest of the pipeline is bfloat16 (this is also how the training scripts load it).
@@ -280,7 +277,7 @@ def parse_reference(entry: str):
 # own 24 fps and the audio VAE's sample rate.
 parsed_references = [parse_reference(entry) for entry in references]
 
-pdd_callback = None if pdd_config is None else pdd_step_callback(
+pdd_callback = pdd_step_callback(
     transformer, scheduler, audio_scheduler, pdd_config, num_inference_steps
 )
 

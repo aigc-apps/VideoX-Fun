@@ -749,6 +749,9 @@ class VideoSpeechDataset(Dataset):
 
             clip_pixel_values = sample["pixel_values"][0].permute(1, 2, 0).contiguous()
             clip_pixel_values = (clip_pixel_values * 0.5 + 0.5) * 255
+            if self.enable_motion_info:
+                sample["ref_pixel_values"] = pixel_values[:1]
+                sample["clip_idx"] = 0
             sample["clip_pixel_values"] = clip_pixel_values
 
         return sample

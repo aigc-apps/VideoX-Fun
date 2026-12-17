@@ -8,7 +8,6 @@
 # and a flow-matching x0 resample schedule. Reuses WanSelfForcingPipeline
 # helpers (T5 encode, KV/cross-attn cache init, VAE decode).
 
-import inspect
 from typing import List, Optional, Union
 
 import numpy as np
@@ -22,53 +21,12 @@ from einops import rearrange
 from ..models import WanTransformer3DModel_LingbotWorldFast
 from ..data.utils import (compute_relative_poses, get_Ks_transformed,
                           get_plucker_embeddings, interpolate_camera_poses)
+from ..utils import retrieve_timesteps, stochastic_sampling_step
 from ..utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
                                 get_sampling_sigmas)
 from ..utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from .pipeline_wan_self_forcing import (WanSelfForcingPipeline,
                                         WanSelfForcingPipelineOutput)
-
-
-# Copied from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion.retrieve_timesteps
-def retrieve_timesteps(
-    scheduler,
-    num_inference_steps: Optional[int] = None,
-    device: Optional[Union[str, torch.device]] = None,
-    timesteps: Optional[List[int]] = None,
-    sigmas: Optional[List[float]] = None,
-    **kwargs,
-):
-    """
-    Calls the scheduler's ``set_timesteps`` method and retrieves timesteps from the
-    scheduler after the call. Handles custom timesteps / sigmas. Any kwargs will be
-    supplied to ``scheduler.set_timesteps``.
-    """
-    if timesteps is not None and sigmas is not None:
-        raise ValueError("Only one of `timesteps` or `sigmas` can be passed. Please choose one to set custom values")
-    if timesteps is not None:
-        accepts_timesteps = "timesteps" in set(inspect.signature(scheduler.set_timesteps).parameters.keys())
-        if not accepts_timesteps:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" timestep schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(timesteps=timesteps, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-        num_inference_steps = len(timesteps)
-    elif sigmas is not None:
-        accept_sigmas = "sigmas" in set(inspect.signature(scheduler.set_timesteps).parameters.keys())
-        if not accept_sigmas:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" sigmas schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(sigmas=sigmas, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-        num_inference_steps = len(timesteps)
-    else:
-        scheduler.set_timesteps(num_inference_steps, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-    return timesteps, num_inference_steps
 
 
 class WanFunLingbotWorldFastPipeline(WanSelfForcingPipeline):
@@ -437,11 +395,11 @@ class WanFunLingbotWorldFastPipeline(WanSelfForcingPipeline):
                         # predict x0 from the velocity and renoise to the next
                         # timestep with fresh Gaussian noise. On the last step
                         # t_i_1 == 0, collapsing the latent to the x0 prediction.
-                        t_i = (timesteps[step_idx] / self.scheduler.config.num_train_timesteps).to(weight_dtype)
-                        t_i_1 = (timesteps[step_idx + 1] / self.scheduler.config.num_train_timesteps).to(weight_dtype)
-                        x0 = current_latent - flow_pred * t_i
-                        current_latent = (1 - t_i_1) * x0 + t_i_1 * torch.randn(
-                            x0.shape, dtype=x0.dtype, device=device, generator=generator)
+                        x0, current_latent = stochastic_sampling_step(
+                            current_latent, flow_pred, timesteps, step_idx, generator,
+                            weight_dtype=weight_dtype,
+                            num_timesteps=self.scheduler.config.num_train_timesteps,
+                        )
                     else:
                         # Generic fallback: delegate to the scheduler's own step()
                         # so each sampler (Flow Euler, UniPC, DPM++) applies its

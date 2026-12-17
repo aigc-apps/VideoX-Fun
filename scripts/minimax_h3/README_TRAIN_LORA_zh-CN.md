@@ -282,7 +282,8 @@ accelerate launch --mixed_precision="bf16" --use_fsdp --fsdp_auto_wrap_policy TR
 | `--low_vram` | VAE 与条件器常驻 CPU，仅在编码时移上 GPU | - |
 | `--train_mode` | `t2v`（纯文本）或 `fl2va`（首帧 keyframe 条件，keyframe 取自训练样本自身） | `fl2va` |
 | `--t2v_ratio` | 在 `--train_mode=fl2va` 下，按该比例的步数丢弃 keyframe 改训 t2v，使一次训练同时保留两种条件。取值须在 [0, 1] 内且仅适用于 fl2va；0 表示纯 fl2va | 0.25 |
-| `--resume_from_checkpoint` | 从 checkpoint 路径恢复训练，使用 `"latest"` 自动选择最新 | 无 |
+| `--save_state` | 保存可续训的目录及其中的 LoRA 导出。FSDP 全分片和 ZeRO-3 会自动启用 | 可选 |
+| `--resume_from_checkpoint` | 从 `checkpoint-50` 等训练状态目录恢复。使用 `latest` 选择 `--output_dir` 下最新的检查点 | 默认不设置 |
 | `--validation_steps` | 每 N 步执行一次验证 | 2000 |
 | `--validation_epochs` | 每 N 个 epoch 执行一次验证 | 5 |
 | `--validation_prompts` | 验证时使用的 prompt | `"A man in a blue blazer..."` |
@@ -498,6 +499,8 @@ NCCL_DEBUG=INFO
 
 ## 四、推理测试
 
+FSDP 快速开始示例在第 50 步写出 `checkpoint-50/lora_diffusion_pytorch_model.safetensors`。未启用 `--save_state` 时，训练脚本在 `--output_dir` 下直接导出 `checkpoint-50.safetensors`。推理时将 `lora_path` 指向 Kohya 或 PEFT 权重文件，并保持 `pdd_lora_path = None`。续训需要完整的检查点目录。视频 PDD 检查点的用法见 [PDD 指南](README_TRAIN_PDD_LORA_zh-CN.md)。
+
 ### 4.1 推理参数
 
 **关键参数说明**：
@@ -513,7 +516,7 @@ NCCL_DEBUG=INFO
 | `model_name` | 模型路径 | `models/Diffusion_Transformer/MiniMax-H3` |
 | `transformer_path` | 训练好的 Transformer 权重路径 | `None` |
 | `vae_path` | 训练好的 VAE 权重路径 | `None` |
-| `lora_path` | LoRA 权重路径 | `output_dir_minimax_h3_lora/checkpoint-xxx/lora_diffusion_pytorch_model.safetensors` |
+| `lora_path` | LoRA 权重路径 | `output_dir_minimax_h3_lora/checkpoint-50/lora_diffusion_pytorch_model.safetensors` |
 | `sample_size` | 生成视频分辨率 `[height, width]`；宽高必须是 32 的倍数。设为 `None` 时使用 MiniMax-H3 自带的 16:9 画布（768x1344） | `[704, 1280]` |
 | `video_length` | 生成帧数，会向上取整到视频 VAE 可解码的下一个 `17*n+5`（时长保持在 0 到 16 秒之间） | 124 |
 | `fps` | 每秒帧数（MiniMax-H3 固定以 24 fps 生成） | 24 |
@@ -537,16 +540,12 @@ NCCL_DEBUG=INFO
 | `model_cpu_offload_and_qfloat8` | CPU 卸载 + FP8 量化 | 中低 |
 | `model_group_offload` | 层级分组在 CPU/CUDA 间换入换出 | 低 |
 | `sequential_cpu_offload` | 逐层卸载（最慢） | 最低 |
+| `text_encoder_offload` | Transformer 常驻 GPU，卸载文本编码器 | 中 |
+| `text_encoder_offload_and_qfloat8` | FP8 Transformer 常驻 GPU，卸载文本编码器 | 中低 |
 
 > 💡 transformer 在 bfloat16 下有 61.7 GB，Qwen3-VL 条件器还有 62.1 GB，因此单张 80 GB 卡需要使用 `model_cpu_offload` 或 `model_group_offload`。
 
 ### 4.2 单 GPU 推理
-
-运行单卡推理：
-
-```bash
-python examples/minimax_h3/predict_t2v.py
-```
 
 按需编辑 `examples/minimax_h3/predict_t2v.py`。LoRA 推理请重点关注以下参数：
 
@@ -555,13 +554,19 @@ python examples/minimax_h3/predict_t2v.py
 GPU_memory_mode = "model_cpu_offload"
 # 您的实际模型路径
 model_name = "models/Diffusion_Transformer/MiniMax-H3"  
-# LoRA 权重路径，如 "output_dir_minimax_h3_lora/checkpoint-xxx/lora_diffusion_pytorch_model.safetensors"
-lora_path = None
+# 指向所选步数导出的普通 LoRA 权重。
+lora_path = "output_dir_minimax_h3_lora/checkpoint-50/lora_diffusion_pytorch_model.safetensors"
+pdd_lora_path = None
 # LoRA 权重强度
 lora_weight = 0.55  
 # 按要生成的内容填写
 prompt = "A red fox trotting through a snowy pine forest, snow crunching underfoot"  
-# ...
+```
+
+运行单卡推理：
+
+```bash
+python examples/minimax_h3/predict_t2v.py
 ```
 
 ### 4.3 多 GPU 并行推理
@@ -588,7 +593,8 @@ ring_degree = 1     # 序列维度并行
 **配置原则**：
 - `ulysses_degree` 必须能整除模型的注意力头数
 - `ring_degree` 在序列维度切分，会影响通信开销；头数能整除时尽量不用
-- 多卡走 xfuser 序列并行路径，**与 `*cpu_offload*` 显存模式不兼容**（accelerate 的 offload hook 绑定单一设备）；多卡时请使用 `model_full_load` / `model_full_load_and_qfloat8`，并用 `fsdp_dit` / `fsdp_text_encoder` 节省显存
+- 同时启用 `fsdp_dit = True` 和 `fsdp_text_encoder = True` 时，建议先用 `model_full_load` 或 `model_full_load_and_qfloat8`。不量化且需要卸载时，可选 `model_cpu_offload` 或 `sequential_cpu_offload`。FSDP 管理 Transformer 和文本编码器分片，管线单独卸载视频与音频 VAE。
+- 使用 FP8 分片时，可选择 `model_full_load_and_qfloat8` 让 Transformer 分片常驻 GPU。`model_cpu_offload_and_qfloat8` 不会为这些分片启用 FSDP 的 CPU 卸载。
 
 **配置示例**：
 

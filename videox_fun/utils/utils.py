@@ -159,6 +159,53 @@ def save_videos_grid(videos: torch.Tensor, path: str, rescale=False, n_rows=6, f
         )
     print(f"Saved video to: {path}")
 
+def save_sanity_check(batch, output_dir, global_step, *, extra_keys=(), extension="mp4", rescale=True,
+                      name_template=None):
+    """Save a training batch and its conditions, sharing one filename stem per sample."""
+    directory = os.path.join(output_dir, "sanity_check")
+    os.makedirs(directory, exist_ok=True)
+    names = []
+    for idx, pixels in enumerate(batch["pixel_values"]):
+        if name_template is not None:
+            name = name_template.format(step=global_step, idx=idx)
+        else:
+            text = batch["text"][idx] or ""
+            prompt = "-".join(text.replace("/", "").replace("\\", "").split())[:10]
+            name = f"{global_step}-{idx}"
+            if prompt:
+                name += f"-{prompt}"
+        names.append(name)
+
+        if extension == "png":
+            image = pixels[0].detach().float().cpu().permute(1, 2, 0).numpy()
+            Image.fromarray((image * 255).clip(0, 255).astype(np.uint8)).save(os.path.join(directory, f"{name}.png"))
+        else:
+            video = pixels.detach().cpu().transpose(0, 1).unsqueeze(0)
+            save_videos_grid(video, os.path.join(directory, f"{name}.{extension}"), rescale=rescale)
+
+        for key in extra_keys:
+            value = batch[key][idx]
+            if key == "clip_pixel_values":
+                image = value.detach().to(device="cpu", dtype=torch.uint8).numpy()
+                Image.fromarray(image).save(os.path.join(directory, f"clip_{name}.png"))
+                continue
+            video = value.detach().cpu().transpose(0, 1).unsqueeze(0)
+            if key == "mask" and video.shape[1] == 1:
+                video = video.expand(-1, 3, -1, -1, -1)
+            filename = {
+                "control_pixel_values": f"{name}_control.{extension}",
+                "ref_pixel_values": f"{name}_ref.gif",
+                "motion_pixel_values": f"{name}_motion.mp4",
+                "face_pixel_values": f"{name}_face.mp4",
+                "background_pixel_values": f"{name}_bg.mp4",
+                "subject_images": f"{name}_subject.gif",
+                "mask_pixel_values": f"mask_pixel_{name}.gif" if extension == "gif" else f"mask_{name}.mp4",
+                "mask": f"mask_{name}.{extension}",
+            }[key]
+            save_videos_grid(video, os.path.join(directory, filename), rescale=rescale)
+    return names
+
+
 class StreamVideoSaver:
     """Incrementally write video frames to an mp4 as each block is decoded.
 
@@ -640,26 +687,20 @@ def get_video_to_video_latent(input_video_path, video_length, sample_size, fps=N
     return input_video, input_video_mask, ref_image, clip_image
 
 def get_image_latent(ref_image=None, sample_size=None, padding=False):
-    if ref_image is not None:
-        if isinstance(ref_image, str):
-            ref_image = Image.open(ref_image).convert("RGB")
-            if padding:
-                ref_image = padding_image(ref_image, sample_size[1], sample_size[0])
-            ref_image = ref_image.resize((sample_size[1], sample_size[0]))
-            ref_image = torch.from_numpy(np.array(ref_image))
-            ref_image = ref_image.unsqueeze(0).permute([3, 0, 1, 2]).unsqueeze(0) / 255
-        elif isinstance(ref_image, Image.Image):
-            ref_image = ref_image.convert("RGB")
-            if padding:
-                ref_image = padding_image(ref_image, sample_size[1], sample_size[0])
-            ref_image = ref_image.resize((sample_size[1], sample_size[0]))
-            ref_image = torch.from_numpy(np.array(ref_image))
-            ref_image = ref_image.unsqueeze(0).permute([3, 0, 1, 2]).unsqueeze(0) / 255
-        else:
-            ref_image = torch.from_numpy(np.array(ref_image))
-            ref_image = ref_image.unsqueeze(0).permute([3, 0, 1, 2]).unsqueeze(0) / 255
+    if ref_image is None:
+        return None
 
-    return ref_image
+    if isinstance(ref_image, (str, Image.Image)):
+        ref_image = get_image(ref_image)
+        if padding:
+            from ..data import padding_image
+
+            ref_image = padding_image(ref_image, sample_size[1], sample_size[0])
+        ref_image = ref_image.resize((sample_size[1], sample_size[0]))
+
+    ref_image = torch.from_numpy(np.array(ref_image))
+    return ref_image.unsqueeze(0).permute(3, 0, 1, 2).unsqueeze(0) / 255
+
 
 def get_image(ref_image=None):
     if ref_image is not None:
@@ -669,34 +710,6 @@ def get_image(ref_image=None):
             ref_image = ref_image.convert("RGB")
 
     return ref_image
-
-def padding_image(images, new_width, new_height):
-    new_image = Image.new('RGB', (new_width, new_height), (255, 255, 255))
-
-    aspect_ratio = images.width / images.height
-    if new_width / new_height > 1:
-        if aspect_ratio > new_width / new_height:
-            new_img_width = new_width
-            new_img_height = int(new_img_width / aspect_ratio)
-        else:
-            new_img_height = new_height
-            new_img_width = int(new_img_height * aspect_ratio)
-    else:
-        if aspect_ratio > new_width / new_height:
-            new_img_width = new_width
-            new_img_height = int(new_img_width / aspect_ratio)
-        else:
-            new_img_height = new_height
-            new_img_width = int(new_img_height * aspect_ratio)
-
-    resized_img = images.resize((new_img_width, new_img_height))
-
-    paste_x = (new_width - new_img_width) // 2
-    paste_y = (new_height - new_img_height) // 2
-
-    new_image.paste(resized_img, (paste_x, paste_y))
-
-    return new_image
 
 def timer(func):
     def wrapper(*args, **kwargs):

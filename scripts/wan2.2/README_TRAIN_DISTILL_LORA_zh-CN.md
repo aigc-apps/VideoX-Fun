@@ -344,7 +344,7 @@ accelerate launch --use_deepspeed --deepspeed_config_file config/zero_stage2_con
 | `--uniform_sampling` | 均匀采样 timestep | - |
 | `--low_vram` | 低显存模式 | - |
 | `--boundary_type` | Wan2.2双Transformer边界类型：`low`（训练低噪声模型）、`high`（训练高噪声模型）、`full`（训练单模型如TI2V-5B） | `low` |
-| `--train_mode` | 训练模式：`normal`（普通T2V）或 `i2v`（图生视频） | `normal` |
+| `--train_mode` | 训练模式（`normal` / `i2v` / 5B 的 `ti2v`） | `normal` |
 | `--resume_from_checkpoint` | 恢复训练路径,使用 `"latest"` 自动选择最新 checkpoint | None |
 | `--validation_steps` | 每 N 步执行一次验证 | 2000 |
 | `--validation_epochs` | 每 N 个 epoch 执行一次验证 | 5 |
@@ -944,6 +944,8 @@ python examples/wan2.2/predict_ti2v.py
 
 根据需求修改编辑 `examples/wan2.2/predict_ti2v.py`,初次推理重点关注如下参数,如果对其他参数感兴趣,请查看上方的推理参数解析。
 
+5B 使用 `--train_mode="ti2v"`、`--boundary_type="full"` 和 `config/wan2.2/wan_civitai_5b.yaml`。图生分支固定首帧，只对生成区域计算蒸馏和去噪损失。验证按训练时间步执行随机采样。用四步蒸馏权重推理时开启 `stochastic_sampling`，普通权重保持默认值 `False`。
+
 ```python
 # 根据显卡显存选择
 GPU_memory_mode = "sequential_cpu_offload"
@@ -958,6 +960,9 @@ lora_path = None
 # 高噪声模型的 LoRA 权重路径（TI2V不使用）
 lora_high_path = None  
 # 蒸馏模型通常使用 4 步
+sampler_name = "Flow"
+stochastic_sampling = True
+shift = 5
 num_inference_steps = 4
 # 蒸馏模型 guidance_scale 通常为 1.0
 guidance_scale = 1.0

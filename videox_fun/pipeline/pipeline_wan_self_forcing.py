@@ -16,34 +16,13 @@ from diffusers.video_processor import VideoProcessor
 
 from ..models import (AutoencoderKLWan, AutoTokenizer, WanT5EncoderModel,
                       WanTransformer3DModel_SelfForcing)
+from ..utils import (retrieve_timesteps, stochastic_sampling_step,
+                     stochastic_sampling_timesteps)
 from ..utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
                                 get_sampling_sigmas)
 from ..utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
-
-
-def stochastic_sampling_timesteps(num_inference_steps, shift, device, num_timesteps=1000, timestep_list=None):
-    """Official FlashHead timestep schedule with shift transform.
-
-    Hardcoded schedules match the CF reference for distilled few-step inference:
-      - 4-step: [1000, 750, 500, 250] — Stage 2 CCD (`causal_cd_framewise.yaml`)
-      - 2-step: [1000, 500]           — Stage 3 DMD (`causal_forcing_dmd_framewise_2step.yaml`)
-    Anything else falls back to linspace. An explicit `timestep_list` overrides
-    all of the above (per-block schedules such as the official One-Forcing
-    first-frame list).
-    """
-    if timestep_list is not None:
-        timesteps = list(timestep_list)
-    elif num_inference_steps == 4:
-        timesteps = [1000, 750, 500, 250]
-    elif num_inference_steps == 2:
-        timesteps = [1000, 500]
-    else:
-        timesteps = np.linspace(num_timesteps, 1, num_inference_steps, dtype=np.float32).tolist()
-    timesteps = torch.tensor(timesteps + [0.0], dtype=torch.float32, device=device)
-    t = timesteps / num_timesteps
-    return shift * t / (1 + (shift - 1) * t) * num_timesteps
 
 
 EXAMPLE_DOC_STRING = """
@@ -52,66 +31,6 @@ EXAMPLE_DOC_STRING = """
         pass
         ```
 """
-
-
-# Copied from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion.retrieve_timesteps
-def retrieve_timesteps(
-    scheduler,
-    num_inference_steps: Optional[int] = None,
-    device: Optional[Union[str, torch.device]] = None,
-    timesteps: Optional[List[int]] = None,
-    sigmas: Optional[List[float]] = None,
-    **kwargs,
-):
-    """
-    Calls the scheduler's `set_timesteps` method and retrieves timesteps from the scheduler after the call. Handles
-    custom timesteps. Any kwargs will be supplied to `scheduler.set_timesteps`.
-
-    Args:
-        scheduler (`SchedulerMixin`):
-            The scheduler to get timesteps from.
-        num_inference_steps (`int`):
-            The number of diffusion steps used when generating samples with a pre-trained model. If used, `timesteps`
-            must be `None`.
-        device (`str` or `torch.device`, *optional*):
-            The device to which the timesteps should be moved to. If `None`, the timesteps are not moved.
-        timesteps (`List[int]`, *optional*):
-            Custom timesteps used to override the timestep spacing strategy of the scheduler. If `timesteps` is passed,
-            `num_inference_steps` and `sigmas` must be `None`.
-        sigmas (`List[float]`, *optional*):
-            Custom sigmas used to override the timestep spacing strategy of the scheduler. If `sigmas` is passed,
-            `num_inference_steps` and `timesteps` must be `None`.
-
-    Returns:
-        `Tuple[torch.Tensor, int]`: A tuple where the first element is the timestep schedule from the scheduler and the
-        second element is the number of inference steps.
-    """
-    if timesteps is not None and sigmas is not None:
-        raise ValueError("Only one of `timesteps` or `sigmas` can be passed. Please choose one to set custom values")
-    if timesteps is not None:
-        accepts_timesteps = "timesteps" in set(inspect.signature(scheduler.set_timesteps).parameters.keys())
-        if not accepts_timesteps:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" timestep schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(timesteps=timesteps, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-        num_inference_steps = len(timesteps)
-    elif sigmas is not None:
-        accept_sigmas = "sigmas" in set(inspect.signature(scheduler.set_timesteps).parameters.keys())
-        if not accept_sigmas:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" sigmas schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(sigmas=sigmas, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-        num_inference_steps = len(timesteps)
-    else:
-        scheduler.set_timesteps(num_inference_steps, device=device, **kwargs)
-        timesteps = scheduler.timesteps
-    return timesteps, num_inference_steps
 
 
 @dataclass
@@ -1010,11 +929,9 @@ class WanSelfForcingPipeline(DiffusionPipeline):
                     
                     # compute the previous noisy sample x_t -> x_t-1
                     if stochastic_sampling:
-                        t_i = (block_timesteps[step_idx] / 1000).to(weight_dtype)
-                        t_i_1 = (block_timesteps[step_idx + 1] / 1000).to(weight_dtype)
-                        denoised_pred = noisy_input - flow_pred * t_i
-                        noisy_input = (1 - t_i_1) * denoised_pred + t_i_1 * torch.randn(
-                            denoised_pred.shape, dtype=denoised_pred.dtype, device=device, generator=generator
+                        denoised_pred, noisy_input = stochastic_sampling_step(
+                            noisy_input, flow_pred, block_timesteps, step_idx, generator,
+                            weight_dtype=weight_dtype,
                         )
                     else:
                         # Delegate to the scheduler's own step() so each sampler

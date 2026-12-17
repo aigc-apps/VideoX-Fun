@@ -120,7 +120,7 @@ def _install_accelerate_dispatch():
             if supports_fsdp_optimizer_adapter(plugin) and kwargs.get("use_dcp", True):
                 import torch
 
-                from .utils.training_utils import (
+                from .utils.checkpoint import (
                     _load_generic_fsdp_optimizer, _load_sharded_fsdp_optimizer,
                     _OptimizerAdapterFallback)
 
@@ -204,7 +204,7 @@ def _install_checkpoint_lifecycle():
     def checkpoint(owner):
         manager = owner.__dict__.get("_videox_checkpoint_manager")
         if manager is None:
-            from .utils.training_utils import AcceleratorCheckpoint
+            from .utils.checkpoint import AcceleratorCheckpoint
             manager = AcceleratorCheckpoint(owner)
             owner.__dict__["_videox_checkpoint_manager"] = manager
         return manager
@@ -226,9 +226,9 @@ def _install_checkpoint_lifecycle():
                 and (mode in ("NO", "FSDP", "DEEPSPEED") or collective_ddp)
                 and (output_dir is not None or owner.project_configuration.automatic_checkpoint_naming)
                 and not getattr(owner.project_configuration, "save_on_each_node", False)):
-            from .utils.training_utils import (_native_group_for,
-                                               save_native_group_component,
-                                               save_native_transaction)
+            from .utils.checkpoint import (_native_group_for,
+                                           save_native_group_component,
+                                           save_native_transaction)
             if output_dir is not None and (_native_group_for(output_dir) is not None or
                     (owner.__dict__.get("videox_checkpoint_grouped", False)
                      and not owner.project_configuration.automatic_checkpoint_naming)):
@@ -250,10 +250,10 @@ def _install_checkpoint_lifecycle():
         if (_accelerate_patch_requested() and (mode in ("NO", "FSDP", "DEEPSPEED") or collective_ddp)
                 and input_dir is not None
                 and not getattr(owner.project_configuration, "save_on_each_node", False)):
-            from .utils.training_utils import recover_native_checkpoint
+            from .utils.checkpoint import recover_native_checkpoint
             recover_native_checkpoint(owner, input_dir)
         if mode == "FSDP":
-            from .utils.training_utils import dispatch_checkpoint
+            from .utils.checkpoint import dispatch_checkpoint
             return dispatch_checkpoint(owner, "load_state", native_load, input_dir, **kwargs)
         return native_load(owner, input_dir, **kwargs)
 
@@ -304,27 +304,33 @@ install_accelerate_patches()
 if importlib.util.find_spec("accelerate") is not None:
     configure_accelerate_distributed_timeout()
 
-# Load training support once without importing optional image/video utilities.
-# Register the canonical name temporarily during execution for dataclasses;
-# utils.__init__ restores it once the parent package is loaded.
+# Load training support without importing the optional image/video dependencies.
 import sys
 
-_training_module_name = f"{__name__}.utils.training_utils"
-_training_bootstrap_name = f"{__name__}._training_utils_bootstrap"
-_training_module = sys.modules.get(_training_module_name) or sys.modules.get(_training_bootstrap_name)
-if _training_module is None:
-    _training_path = os.path.join(os.path.dirname(__file__), "utils", "training_utils.py")
-    _training_spec = importlib.util.spec_from_file_location(_training_module_name, _training_path)
-    if _training_spec is None or _training_spec.loader is None:
-        raise ImportError(f"Cannot load training support from {_training_path}")
-    _training_module = importlib.util.module_from_spec(_training_spec)
-    sys.modules[_training_module_name] = _training_module
-    sys.modules[_training_bootstrap_name] = _training_module
+
+def _load_training_module(name):
+    module_name = f"{__name__}.utils.{name}"
+    module = sys.modules.get(module_name)
+    if module is not None:
+        return module
+
+    path = os.path.join(os.path.dirname(__file__), "utils", f"{name}.py")
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load training support from {path}")
+    module = importlib.util.module_from_spec(spec)
+    # Dataclasses need their module registered while the class is created.
+    sys.modules[module_name] = module
     try:
-        _training_spec.loader.exec_module(_training_module)
-    except BaseException:
-        sys.modules.pop(_training_bootstrap_name, None)
-        raise
+        spec.loader.exec_module(module)
     finally:
-        sys.modules.pop(_training_module_name, None)
+        sys.modules.pop(module_name, None)
+    return module
+
+
+if "_training_module" not in globals():
+    _training_module = _load_training_module("training_utils")
+if "_checkpoint_module" not in globals():
+    _checkpoint_module = _load_training_module("checkpoint")
 _training_module.install_training_precision()
+_checkpoint_module.install_checkpoint_hooks()

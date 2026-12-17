@@ -43,12 +43,10 @@ import gc
 import logging
 import math
 import os
-import pickle
 import random
 import shutil
 import sys
 
-import accelerate
 import diffusers
 import numpy as np
 import torch
@@ -63,7 +61,6 @@ from diffusers.utils import check_min_version, deprecate
 from diffusers.utils.torch_utils import is_compiled_module
 from einops import rearrange
 from omegaconf import OmegaConf
-from packaging import version
 from PIL import Image
 from torch.utils.tensorboard import SummaryWriter
 from torchvision import transforms
@@ -76,35 +73,37 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
-                             ASPECT_RATIO_RANDOM_CROP_PROB,
-                             AspectRatioBatchImageVideoSampler,
-                             ImageVideoDataset, ImageVideoSampler,
-                             RandomSampler, VideoDataset, get_closest_ratio)
+from videox_fun.data import (
+    ASPECT_RATIO_512,
+    ASPECT_RATIO_RANDOM_CROP_512,
+    ASPECT_RATIO_RANDOM_CROP_PROB,
+    AspectRatioBatchImageVideoSampler,
+    ImageVideoDataset,
+    ImageVideoSampler,
+    RandomSampler,
+    VideoDataset,
+    get_video_sample_length,
+    get_closest_ratio,
+)
 from videox_fun.models import (AutoencoderKLWan, AutoencoderKLWan3_8,
                                AutoencoderTinyWan)
 from videox_fun.utils import (add_training_precision_args,
+                              defer_checkpoint_cleanup, resume_from_checkpoint, save_checkpoint,
                               FSDPEMA, PauseAwareTqdm,
                               build_trainable_optimizer_groups,
+                              clip_gradients,
                               configure_gradient_checkpointing_save_on_cpu,
                               configure_training_precision, create_optimizer,
                               initialize_training_seed,
                               parse_trainable_module_learning_rates,
-                              save_videos_grid)
+                              save_videos_grid,
+                              register_checkpoint_hooks, register_ema_hooks)
 
 # Will error if the minimal version of diffusers is not installed.
 check_min_version("0.18.0.dev0")
 
 logger = get_logger(__name__, log_level="INFO")
 
-
-def linear_decay(initial_value, final_value, total_steps, current_step):
-    if current_step >= total_steps:
-        return final_value
-    current_step = max(0, current_step)
-    step_size = (final_value - initial_value) / total_steps
-    current_value = initial_value + step_size * current_step
-    return current_value
 
 
 def log_validation(vae, tae, args, accelerator, weight_dtype, global_step):
@@ -803,66 +802,17 @@ def main():
             )
 
     # ==================== Save/Load Hooks ====================
-    if version.parse(accelerate.__version__) >= version.parse("0.16.0"):
-        if fsdp_plugin is not None or zero_stage == 3:
-            def save_model_hook(models, weights, output_dir):
-                accelerate_state_dict = accelerator.get_state_dict(models[-1], unwrap=True)
-                if accelerator.is_main_process:
-                    from safetensors.torch import save_file
-                    safetensor_save_path = os.path.join(output_dir, "diffusion_pytorch_model.safetensors")
-                    accelerate_state_dict = {k: v.to(dtype=weight_dtype) for k, v in accelerate_state_dict.items()}
-                    save_file(accelerate_state_dict, safetensor_save_path, metadata={"format": "pt"})
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-                if args.use_ema:
-                    # Every rank joins the FULL_STATE_DICT all-gather inside.
-                    ema_tae.save_pretrained(os.path.join(output_dir, "taehv_ema"))
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_tae.load_pretrained(os.path.join(input_dir, "taehv_ema"))
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-        else:
-            def save_model_hook(models, weights, output_dir):
-                if accelerator.is_main_process:
-                    if args.use_ema:
-                        ema_tae.save_pretrained(os.path.join(output_dir, "taehv_ema"))
-                    accelerator.unwrap_model(models[0]).save_pretrained(os.path.join(output_dir, "taehv"))
-                    if not args.use_deepspeed:
-                        weights.pop()
-                    with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
-                        pickle.dump([batch_sampler.sampler._pos_start, first_epoch], file)
-
-            def load_model_hook(models, input_dir):
-                if args.use_ema:
-                    ema_path = os.path.join(input_dir, "taehv_ema")
-                    if os.path.exists(ema_path):
-                        load_ema = EMAModel.from_pretrained(ema_path, AutoencoderTinyWan)
-                        ema_tae.load_state_dict(load_ema.state_dict())
-                        ema_tae.to(accelerator.device)
-                        del load_ema
-
-                for i in range(len(models)):
-                    model = accelerator.unwrap_model(models.pop())
-                    load_model = AutoencoderTinyWan.from_pretrained(input_dir, subfolder="taehv")
-                    model.register_to_config(**load_model.config)
-                    model.load_state_dict(load_model.state_dict())
-                    del load_model
-
-                pkl_path = os.path.join(input_dir, "sampler_pos_start.pkl")
-                if os.path.exists(pkl_path):
-                    with open(pkl_path, 'rb') as file:
-                        loaded_number, _ = pickle.load(file)
-                        batch_sampler.sampler._pos_start = max(loaded_number - args.dataloader_num_workers * accelerator.num_processes * 2, 0)
-                    print(f"Load pkl from {pkl_path}. Get loaded_number = {loaded_number}.")
-
-        accelerator.register_save_state_pre_hook(save_model_hook)
-        accelerator.register_load_state_pre_hook(load_model_hook)
+    register_checkpoint_hooks(
+        accelerator, args, sampler=lambda: batch_sampler.sampler, get_epoch=lambda: epoch,
+        sharded=fsdp_plugin is not None or zero_stage == 3, weight_dtype=weight_dtype,
+        model_cls=AutoencoderTinyWan, subfolder="taehv",
+        load_kwargs={},
+    )
+    if args.use_ema:
+        register_ema_hooks(
+            accelerator, ema_tae, model_cls=AutoencoderTinyWan,
+            subfolder="taehv_ema", load_kwargs={}, optional=True,
+        )
 
     if args.gradient_checkpointing:
         tae.enable_gradient_checkpointing()
@@ -918,25 +868,25 @@ def main():
         fix_size = None if args.fix_sample_size is None else [args.video_sample_height, args.video_sample_width]
 
         def collate_fn(examples):
-            new_examples = {}
+            new_examples                 = {}
             new_examples["pixel_values"] = []
 
             pixel_value = examples[0]["pixel_values"]
-            f, h, w, c = np.shape(pixel_value)
+            (f, h, w, c) = np.shape(pixel_value)
 
             if fix_size is None:
-                closest_size, closest_ratio = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
+                (closest_size, closest_ratio) = get_closest_ratio(h, w, ratios=aspect_ratio_sample_size)
                 spatial_ratio = int(vae.config.spatial_compression_ratio)
                 closest_size = [int(x / spatial_ratio) * spatial_ratio for x in closest_size]
                 target_size = closest_size
             else:
                 target_size = fix_size
 
-            min_example_length = min([example["pixel_values"].shape[0] for example in examples])
-            batch_video_length = int(min(args.video_sample_n_frames + sample_n_frames_bucket_interval, min_example_length))
-            batch_video_length = (batch_video_length - 1) // sample_n_frames_bucket_interval * sample_n_frames_bucket_interval + 1
-            if batch_video_length <= 0:
-                batch_video_length = 1
+            batch_video_length = get_video_sample_length(
+                examples,
+                args.video_sample_n_frames + sample_n_frames_bucket_interval,
+                sample_n_frames_bucket_interval,
+            )
 
             for example in examples:
                 pixel_values = torch.from_numpy(example["pixel_values"]).permute(0, 3, 1, 2).contiguous()
@@ -944,23 +894,26 @@ def main():
 
                 if fix_size is None:
                     if closest_size[0] / h > closest_size[1] / w:
-                        resize_size = closest_size[0], int(w * closest_size[0] / h)
+                        resize_size = (closest_size[0], int(w * closest_size[0] / h))
                     else:
-                        resize_size = int(h * closest_size[1] / w), closest_size[1]
+                        resize_size = (int(h * closest_size[1] / w), closest_size[1])
                 else:
-                    # Aspect-preserving cover resize, same as scripts/taehv/train_taehv_super.py.
                     scale = max(fix_size[0] / h, fix_size[1] / w)
-                    resize_size = math.ceil(h * scale), math.ceil(w * scale)
+                    resize_size = (math.ceil(h * scale), math.ceil(w * scale))
 
-                transform = transforms.Compose([
-                    transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),
-                    transforms.CenterCrop(target_size),
-                    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
-                ])
+                transform = transforms.Compose(
+                    [
+                        transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR),
+                        transforms.CenterCrop(target_size),
+                        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
+                    ]
+                )
+
                 pixel_values = transform(pixel_values)[:batch_video_length]
                 new_examples["pixel_values"].append(pixel_values)
 
             new_examples["pixel_values"] = torch.stack(new_examples["pixel_values"])
+
             return new_examples
 
         train_dataloader = torch.utils.data.DataLoader(
@@ -1048,47 +1001,18 @@ def main():
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
-    global_step = 0
-    first_epoch = 0
 
-    # Resume from checkpoint
-    if args.resume_from_checkpoint == "latest":
-        accelerator.recover_checkpoint_directories(args.output_dir)
-    if args.resume_from_checkpoint:
-        if args.resume_from_checkpoint != "latest":
-            path = args.resume_from_checkpoint
-            if not os.path.isabs(path) and not os.path.exists(path):
-                path = os.path.join(args.output_dir, path)
-        else:
-            dirs = [name for name in os.listdir(args.output_dir)
-                    if name.startswith("checkpoint-") and name.split("-")[-1].isdigit()
-                    and os.path.isdir(os.path.join(args.output_dir, name))]
-            dirs.sort(key=lambda name: int(name.split("-")[-1]))
-            path = os.path.join(args.output_dir, dirs[-1]) if dirs else None
-
-        if path is None:
-            accelerator.print(f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new training run.")
-            args.resume_from_checkpoint = None
-            initial_global_step = 0
-        else:
-            global_step = int(os.path.basename(os.path.normpath(path)).split("-")[-1])
-            initial_global_step = global_step
-            pkl_path = os.path.join(path, "sampler_pos_start.pkl")
-            if os.path.exists(pkl_path):
-                with open(pkl_path, 'rb') as file:
-                    _, first_epoch = pickle.load(file)
-            else:
-                first_epoch = global_step // num_update_steps_per_epoch
-            accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(path)
-    else:
-        initial_global_step = 0
+    # This trainer also accepts a checkpoint relative to the working directory.
+    if args.resume_from_checkpoint and args.resume_from_checkpoint != "latest" and os.path.isdir(args.resume_from_checkpoint):
+        args.resume_from_checkpoint = os.path.abspath(args.resume_from_checkpoint)
+    global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
 
     progress_bar = PauseAwareTqdm(
-        range(0, args.max_train_steps), initial=initial_global_step, desc="Steps",
+        range(0, args.max_train_steps), initial=global_step, desc="Steps",
         disable=not accelerator.is_local_main_process,
     )
 
+    epoch = first_epoch
     for epoch in range(first_epoch, args.num_train_epochs):
         if global_step >= args.max_train_steps:
             break
@@ -1145,28 +1069,14 @@ def main():
                 # Backpropagate
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    if not args.use_deepspeed and not args.use_fsdp:
-                        trainable_params_grads = [p.grad for p in trainable_params if p.grad is not None]
-                        if trainable_params_grads:
-                            trainable_params_total_norm = torch.norm(
-                                torch.stack([torch.norm(g.detach(), 2) for g in trainable_params_grads]), 2
-                            )
-                            max_grad_norm = linear_decay(
-                                args.max_grad_norm * args.initial_grad_norm_ratio,
-                                args.max_grad_norm, args.abnormal_norm_clip_start, global_step
-                            )
-                            if trainable_params_total_norm / max_grad_norm > 5 and global_step > args.abnormal_norm_clip_start:
-                                actual_max_grad_norm = max_grad_norm / min((trainable_params_total_norm / max_grad_norm), 10)
-                            else:
-                                actual_max_grad_norm = max_grad_norm
-                        else:
-                            actual_max_grad_norm = args.max_grad_norm
+                    if args.use_deepspeed or args.use_fsdp:
+                        accelerator.clip_grad_norm_(tae.parameters() if args.use_fsdp else trainable_params, args.max_grad_norm)
                     else:
-                        actual_max_grad_norm = args.max_grad_norm
-
-                    accelerator.clip_grad_norm_(
-                        tae.parameters() if args.use_fsdp else trainable_params, actual_max_grad_norm
-                    )
+                        clip_gradients(
+                            accelerator, trainable_params, args.max_grad_norm, global_step,
+                            initial_grad_norm_ratio=args.initial_grad_norm_ratio,
+                            abnormal_norm_clip_start=args.abnormal_norm_clip_start,
+                        )
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
@@ -1187,27 +1097,17 @@ def main():
                 # Checkpointing
                 if global_step % args.checkpointing_steps == 0:
                     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
-                        if accelerator.is_main_process and args.checkpoints_total_limit is not None:
-                            checkpoints = os.listdir(args.output_dir)
-                            checkpoints = [d for d in checkpoints if d.startswith("checkpoint")]
-                            checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-                            if len(checkpoints) >= args.checkpoints_total_limit:
-                                num_to_remove = len(checkpoints) - args.checkpoints_total_limit + 1
-                                removing_checkpoints = checkpoints[0:num_to_remove]
-                                logger.info(f"Removing {len(removing_checkpoints)} checkpoints")
-                                for removing_checkpoint in removing_checkpoints:
-                                    accelerator.defer_checkpoint_removal(os.path.join(args.output_dir, removing_checkpoint))
+                        defer_checkpoint_cleanup(accelerator, args)
 
                         gc.collect()
                         torch.cuda.empty_cache()
-                        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                         # Keep the checkpoint out of the progress bar rate: a minute-long save would
                         # otherwise land in the next step's interval and be shown as a slow step. The
                         # save also stages the whole state in host RAM (safetensors materializes every
                         # tensor as bytes) and leaves the freed blocks in the allocator caches, so the
                         # cache flushes run inside the same window.
                         with progress_bar.paused():
-                            accelerator.save_state(save_path)
+                            save_path = save_checkpoint(accelerator, args, global_step)
                             gc.collect()
                             torch.cuda.empty_cache()
                         logger.info(f"Saved state to {save_path}")
@@ -1260,8 +1160,7 @@ def main():
     if (args.use_deepspeed or args.use_fsdp or accelerator.is_main_process) or accelerator.num_processes > 1:
         gc.collect()
         torch.cuda.empty_cache()
-        save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        accelerator.save_state(save_path)
+        save_path = save_checkpoint(accelerator, args, global_step)
         logger.info(f"Saved state to {save_path}")
 
     accelerator.end_training()
