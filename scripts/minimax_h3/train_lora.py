@@ -25,6 +25,7 @@ import gc
 import inspect
 import logging
 import math
+import copy
 import os
 import random
 import sys
@@ -55,7 +56,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoSampler, RandomSampler,
                              VideoSpeechDataset, get_sample_transform,
@@ -77,7 +79,10 @@ from videox_fun.pipeline.pipeline_minimax_h3 import (
     keyframe_condition_noise, normalize_ref2va_references,
     patchify_video_latents, prepare_keyframe_image, ref2va_condition_rows,
     video_latent_num_frames)
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (get_process_group_handlers,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng,
+                              add_training_precision_args,
                               defer_checkpoint_cleanup, resume_from_checkpoint, save_checkpoint,
                               compute_flow_matching_loss,
                               MiniMaxH3Scheduler, PauseAwareTqdm,
@@ -399,6 +404,8 @@ def log_validation(
     try:
         with torch.no_grad(), torch.autocast(device_type="cuda", dtype=weight_dtype):
             logger.info("Running validation... ")
+            if args.validation_flow_shift is not None:
+                scheduler = copy.deepcopy(scheduler)
             pipeline = MiniMaxH3Pipeline(
                 vae=vae,
                 audio_vae=audio_vae,
@@ -423,8 +430,10 @@ def log_validation(
                     args.validation_prompts[i],
                     height=args.video_sample_size,
                     width=args.video_sample_size,
-                    num_frames=args.video_sample_n_frames,
-                    num_inference_steps=50,
+                    num_frames=args.validation_n_frames,
+                    guidance_scale=args.validation_guidance_scale,
+                    flow_shift=args.validation_flow_shift,
+                    num_inference_steps=args.validation_num_inference_steps,
                     generator=generator,
                 )
                 sample = output.videos.permute(0, 2, 1, 3, 4)  # Pipeline returns [B, T, C, H, W].
@@ -470,12 +479,6 @@ def parse_args():
         help="Revision of pretrained model identifier from huggingface.co/models.",
     )
     parser.add_argument(
-        "--variant",
-        type=str,
-        default=None,
-        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
-    )
-    parser.add_argument(
         "--train_data_dir",
         type=str,
         default=None,
@@ -487,44 +490,19 @@ def parse_args():
         default=None,
         help="A csv/json containing the training data.",
     )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
-        "--max_train_samples",
-        type=int,
+        "--validation_prompts",
+        type=str,
         default=None,
-        help=(
-            "For debugging purposes or quicker training, truncate the number of training examples to this "
-            "value if set."
-        ),
-    )
-    parser.add_argument(
-        "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
-    )
-    parser.add_argument(
-        "--enable_bucket", action="store_true", help="Whether enable bucket sample in datasets."
-    )
-    parser.add_argument(
-        "--random_hw_adapt", action="store_true", help="Whether enable random adapt height and width in datasets."
-    )
-    parser.add_argument(
-        "--training_with_video_token_length", action="store_true", help="The training stage of the model in training.",
-    )
-    parser.add_argument(
-        "--token_sample_size",
-        type=int,
-        default=512,
-        help="Sample size of the token.",
+        nargs="+",
+        help=("A set of prompts evaluated every `--validation_steps` / `--validation_epochs` and logged to `--report_to`."),
     )
     parser.add_argument(
         "--output_dir",
         type=str,
         default="samples/minimax-h3-lora",
         help="The output directory where the model predictions and checkpoints will be written.",
-    )
-    parser.add_argument(
-        "--cache_dir",
-        type=str,
-        default=None,
-        help="The directory where the downloaded models and datasets will be stored.",
     )
     parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
     parser.add_argument(
@@ -546,6 +524,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -604,23 +583,13 @@ def parse_args():
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
     parser.add_argument(
-        "--weighting_scheme",
+        "--logging_dir",
         type=str,
-        default="none",
-        choices=["sigma_sqrt", "logit_normal", "mode", "cosmap", "none"],
-        help=('We default to the "none" weighting scheme for uniform sampling and uniform loss'),
-    )
-    parser.add_argument(
-        "--logit_mean", type=float, default=0.0, help="mean to use when using the `'logit_normal'` weighting scheme."
-    )
-    parser.add_argument(
-        "--logit_std", type=float, default=1.0, help="std to use when using the `'logit_normal'` weighting scheme."
-    )
-    parser.add_argument(
-        "--mode_scale",
-        type=float,
-        default=1.29,
-        help="Scale of mode weighting scheme. Only effective when using the `'mode'` as the `weighting_scheme`.",
+        default="logs",
+        help=(
+            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
+            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
+        ),
     )
     parser.add_argument(
         "--mixed_precision",
@@ -642,15 +611,7 @@ def parse_args():
             ' (default), `"wandb"` and `"comet_ml"`. Use `"all"` to report to all integrations.'
         ),
     )
-    parser.add_argument(
-        "--logging_dir",
-        type=str,
-        default="logs",
-        help=(
-            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
-            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
-        ),
-    )
+    parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
     parser.add_argument(
         "--checkpointing_steps",
         type=int,
@@ -675,28 +636,31 @@ def parse_args():
             ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
         ),
     )
-    parser.add_argument("--save_state", action="store_true", help="Whether or not to save state.")
     parser.add_argument(
-        "--transformer_path",
+        "--validation_epochs",
+        type=int,
+        default=5,
+        help="Run validation every X epochs.",
+    )
+    parser.add_argument(
+        "--validation_steps",
+        type=int,
+        default=2000,
+        help="Run validation every X steps.",
+    )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=50, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=1.0, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
+    parser.add_argument(
+        "--tracker_project_name",
         type=str,
-        default=None,
-        help=("If you want to load the weight from other transformers, input its path."),
-    )
-    parser.add_argument(
-        "--vae_path",
-        type=str,
-        default=None,
-        help=("If you want to load the weight from other vaes, input its path."),
-    )
-    parser.add_argument(
-        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
-    )
-    parser.add_argument(
-        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
-    )
-    parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
-    parser.add_argument(
-        "--use_peft_lora", action="store_true", help="Whether or not to use peft lora."
+        default="minimax_h3_lora",
+        help=(
+            "The `project_name` argument passed to Accelerator.init_trackers for"
+            " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
+        ),
     )
     parser.add_argument(
         "--rank",
@@ -711,48 +675,30 @@ def parse_args():
         help=("The dimension of the LoRA update matrices."),
     )
     parser.add_argument(
-        "--target_name",
-        type=str,
-        default="to_,ff,linear_",
-        help=("The module is trained in loras."),
-    )
-    parser.add_argument(
-        "--lora_skip_name",
-        type=str,
-        default=None,
-        help=("The module is not trained in loras."),
+        "--use_peft_lora", action="store_true", help="Whether or not to use peft lora."
     )
     parser.add_argument(
         "--train_text_encoder",
         action="store_true",
         help="Whether to train the text encoder. If set, the text encoder should be float32 precision.",
     )
-    # MiniMax-H3 specific
     parser.add_argument(
-        "--train_mode",
-        type=str,
-        default="fl2va",
-        choices=["t2v", "fl2va", "ref2va"],
-        help="t2v (text only), fl2va (first-frame keyframe conditioning), or ref2va (reference to video+audio).",
+        "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
     )
     parser.add_argument(
-        "--t2v_ratio",
-        type=float,
-        default=0.0,
-        help=("Under --train_mode=fl2va, the fraction of steps that drop the keyframe and train t2v instead, so one "
-              "run keeps both conditionings. 0 trains fl2va only."),
+        "--enable_bucket", action="store_true", help="Whether enable bucket sample in datasets."
     )
     parser.add_argument(
-        "--video_loss_weight",
-        type=float,
-        default=0.5,
-        help="Weight of the video flow-matching loss in the joint video + audio loss.",
+        "--random_hw_adapt", action="store_true", help="Whether enable random adapt height and width in datasets."
     )
     parser.add_argument(
-        "--audio_loss_weight",
-        type=float,
-        default=0.5,
-        help="Weight of the audio flow-matching loss in the joint video + audio loss.",
+        "--training_with_video_token_length", action="store_true", help="The training stage of the model in training.",
+    )
+    parser.add_argument(
+        "--token_sample_size",
+        type=int,
+        default=512,
+        help="Sample size of the token.",
     )
     parser.add_argument(
         "--video_sample_size",
@@ -784,46 +730,94 @@ def parse_args():
         help="Repeat video entries to balance ratio.",
     )
     parser.add_argument(
+        "--transformer_path",
+        type=str,
+        default=None,
+        help=("If you want to load the weight from other transformers, input its path."),
+    )
+    parser.add_argument(
+        "--vae_path",
+        type=str,
+        default=None,
+        help=("If you want to load the weight from other vaes, input its path."),
+    )
+    parser.add_argument("--save_state", action="store_true", help="Whether or not to save state.")
+    parser.add_argument(
+        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
+    )
+    parser.add_argument(
+        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
+    )
+    parser.add_argument(
         "--low_vram",
         action="store_true",
         help="Keep VAE and conditioner on CPU, move to GPU only while encoding.",
     )
+    # MiniMax-H3 specific
     parser.add_argument(
-        "--offload_every_step",
-        action="store_true",
-        help="Move transformer through CPU between steps (cards far below 62 GB).",
-    )
-    parser.add_argument(
-        "--tracker_project_name",
+        "--train_mode",
         type=str,
-        default="minimax_h3_lora",
-        help=(
-            "The `project_name` argument passed to Accelerator.init_trackers for"
-            " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
-        ),
+        default="fl2va",
+        choices=["t2v", "fl2va", "ref2va"],
+        help="t2v (text only), fl2va (first-frame keyframe conditioning), or ref2va (reference to video+audio).",
     )
     parser.add_argument(
-        "--validation_prompts",
+        "--t2v_ratio",
+        type=float,
+        default=0.0,
+        help=("Under --train_mode=fl2va, the fraction of steps that drop the keyframe and train t2v instead, so one "
+              "run keeps both conditionings. 0 trains fl2va only."),
+    )
+    parser.add_argument(
+        "--video_loss_weight",
+        type=float,
+        default=0.5,
+        help="Weight of the video flow-matching loss in the joint video + audio loss.",
+    )
+    parser.add_argument(
+        "--audio_loss_weight",
+        type=float,
+        default=0.5,
+        help="Weight of the audio flow-matching loss in the joint video + audio loss.",
+    )
+    parser.add_argument(
+        "--weighting_scheme",
+        type=str,
+        default="none",
+        choices=["sigma_sqrt", "logit_normal", "mode", "cosmap", "none"],
+        help=('We default to the "none" weighting scheme for uniform sampling and uniform loss'),
+    )
+    parser.add_argument(
+        "--logit_mean", type=float, default=0.0, help="mean to use when using the `'logit_normal'` weighting scheme."
+    )
+    parser.add_argument(
+        "--logit_std", type=float, default=1.0, help="std to use when using the `'logit_normal'` weighting scheme."
+    )
+    parser.add_argument(
+        "--mode_scale",
+        type=float,
+        default=1.29,
+        help="Scale of mode weighting scheme. Only effective when using the `'mode'` as the `weighting_scheme`.",
+    )
+    parser.add_argument(
+        "--lora_skip_name",
         type=str,
         default=None,
-        nargs="+",
-        help=("A set of prompts evaluated every `--validation_steps` / `--validation_epochs` and logged to `--report_to`."),
+        help=("The module is not trained in loras."),
     )
     parser.add_argument(
-        "--validation_steps",
-        type=int,
-        default=2000,
-        help="Run validation every X steps.",
-    )
-    parser.add_argument(
-        "--validation_epochs",
-        type=int,
-        default=5,
-        help="Run validation every X epochs.",
+        "--target_name",
+        type=str,
+        default="to_,ff,linear_",
+        help=("The module is trained in loras."),
     )
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_sample_n_frames
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
@@ -865,6 +859,7 @@ def main():
     logging_dir = os.path.join(args.output_dir, args.logging_dir)
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -1139,6 +1134,7 @@ def main():
         target_video_sample_fps=MINIMAX_H3_FPS,
         enable_ref2va=(args.train_mode == "ref2va"),
     )
+    limit_train_samples(train_dataset, args.max_train_samples)
 
     # The packed-sequence layout (text tokens + condition + audio + video rows) is per-sample, so a batch larger
     # than one would need a sample loop; batch-level training (mirroring `scripts/ltx2.3/train_lora.py`) therefore
@@ -1447,6 +1443,14 @@ def main():
     needs_offload_grad_reset = reset_fsdp_offload_grads
 
     epoch = first_epoch
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, audio_vae, text_encoder, tokenizer, processor, transformer, scheduler, audio_scheduler,
+                args, accelerator, weight_dtype, global_step,
+            )
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         train_video_loss = 0.0
@@ -1850,7 +1854,7 @@ def main():
                             torch.cuda.empty_cache()
                             torch.cuda.ipc_collect()
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
                     with progress_bar.paused():
                         log_validation(
                             vae, audio_vae, text_encoder, tokenizer, processor, transformer,

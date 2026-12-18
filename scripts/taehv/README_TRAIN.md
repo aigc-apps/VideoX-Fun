@@ -185,7 +185,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv.py \
   --train_data_dir="$DATASET_NAME" \
   --train_data_meta="$DATASET_META_NAME" \
   --fix_sample_size 720 1280 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --video_sample_n_frames=25 \
   --validation_n_frames=49 \
   --train_batch_size=1 \
@@ -248,8 +248,7 @@ export TAE_PATH="taew2_1.safetensors"
 | `--train_data_meta` | Training data metadata file | `datasets/X-Fun-Videos-Demo/metadata_add_width_height.json` |
 | `--train_batch_size` | Batch size (per device) | 1 |
 | `--video_sample_size` | Training resolution | 512 |
-| `--video_sample_stride` | Video sample stride | 1 |
-| `--video_sample_strides` | Space-separated stride candidates; one is drawn at random per clip (overrides `--video_sample_stride`) | `None` |
+| `--video_sample_stride` | Use one fixed stride or choose one of several values per clip | 1 |
 | `--video_sample_n_frames` | Number of frames to sample. **Must be 4k+1** (33, 49, 81, ...) | 33 |
 | `--vae_mini_batch` | Mini batch size for teacher VAE encoding | 1 |
 | `--gradient_accumulation_steps` | Gradient accumulation steps | 1 |
@@ -282,7 +281,7 @@ export TAE_PATH="taew2_1.safetensors"
 - `video_sample_size` sets a square training canvas; pair it with `--enable_bucket` to train on native aspect ratios.
 - `--fix_sample_size 720 1280` pins a fixed non-square canvas (aspect-preserving cover resize + center crop); with `--enable_bucket` it is applied per batch and `video_sample_size` is bumped to `max(fix_sample_size)`.
 - `--video_sample_n_frames` must satisfy `4k+1` (e.g. 33, 49, 81) because both the full VAE and the TAE are causal 4x temporal compressors.
-- `--video_sample_strides 1 2 3` draws a temporal stride at random for every clip (multi-scale temporal augmentation); the frame count requested shrinks as the stride grows, so the time span a clip covers stays roughly the same.
+- `--video_sample_stride 1 2 3` draws a temporal stride at random for every clip (multi-scale temporal augmentation); the frame count requested shrinks as the stride grows, so the time span a clip covers stays roughly the same.
 
 ### 3.4 Training Validation
 

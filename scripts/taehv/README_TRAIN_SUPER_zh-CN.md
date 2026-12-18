@@ -200,7 +200,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --train_data_dir="$DATASET_NAME" \
   --train_data_meta="$DATASET_META_NAME" \
   --fix_sample_size 720 1280 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --video_sample_n_frames=25 \
   --train_batch_size=1 \
   --gradient_accumulation_steps=1 \
@@ -245,7 +245,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --from_scratch \
   --fix_sample_size 720 1280 \
   --video_sample_n_frames=25 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --learning_rate=5e-6 --lr_warmup_steps=200 --lr_min_ratio=0.2 \
   --use_ema --ema_decay=0.999 \
   --dataloader_num_workers=8 --checkpointing_steps=1000 \
@@ -263,7 +263,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --train_data_dir="$DATASET_NAME" \
   --train_data_meta="$DATASET_META_NAME" \
   --fix_sample_size 720 1280 --video_sample_n_frames=25 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --learning_rate=5e-6 --lr_warmup_steps=200 --lr_min_ratio=0.2 \
   --use_ema --ema_decay=0.999 \
   --dataloader_num_workers=8 --checkpointing_steps=1000 \
@@ -291,7 +291,7 @@ optimizer、scheduler、EMA、RNG、step 和 batch 游标；改变 workers 或�
 | `--max_train_samples` | 限制训练样本数量，便于调试；默认使用全部样本 | `None` |
 | `--fix_sample_size` | 固定 `[高, 宽]`，覆盖正方形 `--video_sample_size` | `720 1280` |
 | `--enable_bucket` | 按宽高比将片段分组成变形状 batch，替代固定画布（默认关闭） | 关闭 |
-| `--video_sample_strides` | 每个训练片段随机选择一个采样 stride | `1 2 3` |
+| `--video_sample_stride` | 单个值固定采样间隔，多个值时每个训练片段随机选一个 | `1 2 3` |
 | `--video_sample_n_frames` | 训练片段帧数，必须为 4k+1 | 25 |
 | `--train_batch_size` / `--gradient_accumulation_steps` | 每卡 batch / 梯度累积 | 1 / 1 |
 | `--vae_mini_batch` | 官方 VAE 编码 mini-batch | 1 |
@@ -358,7 +358,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --train_data_meta="datasets/X-Fun-Videos-Demo/metadata_add_width_height.json" \
   --validation_data_meta="datasets/X-Fun-Videos-Demo/metadata_add_width_height.json" \
   --fix_sample_size 64 96 --video_sample_n_frames=5 --validation_n_frames=5 \
-  --video_sample_strides 1 --num_train_epochs=1 --lr_warmup_steps=0 \
+  --video_sample_stride 1 --num_train_epochs=1 --lr_warmup_steps=0 \
   --checkpointing_steps=1 --validation_steps=1 --validation_max_samples=1 \
   --dataloader_num_workers=0 --use_ema --ema_decay=0.999 \
   --output_dir="output_dir_taehv_w2.2_super_smoke"

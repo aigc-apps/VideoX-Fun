@@ -64,23 +64,21 @@ current_file_path = os.path.abspath(__file__)
 project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dirname(current_file_path)), os.path.dirname(os.path.dirname(os.path.dirname(current_file_path)))]
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
-from videox_fun.data import (crop_video_batch, get_sample_transform,
-                             get_video_sample_length, get_random_mask,
-                             get_video_sample_size, resize_mask,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512, ASPECT_RATIO_RANDOM_CROP_512,
+                             ASPECT_RATIO_RANDOM_CROP_PROB, AspectRatioBatchImageVideoSampler,
+                             ImageVideoDataset, ImageVideoSampler, RandomSampler, TextDataset,
+                             VideoReader_contextmanager, crop_video_batch, get_random_mask,
+                             get_sample_transform, get_video_reader_batch,
+                             get_video_sample_length, get_video_sample_size, resize_mask,
                              to_pixel_values)
-from videox_fun.data.bucket_sampler import (
-    ASPECT_RATIO_512,
-    ASPECT_RATIO_RANDOM_CROP_512,
-    ASPECT_RATIO_RANDOM_CROP_PROB,
-    AspectRatioBatchImageVideoSampler,
-    RandomSampler,
-)
-from videox_fun.data.dataset_image_video import ImageVideoDataset, ImageVideoSampler, TextDataset
-from videox_fun.data.utils import VideoReader_contextmanager, get_video_reader_batch
 from videox_fun.models import (AutoencoderKLWan, AutoencoderKLWan3_8, CLIPModel,
                                WanT5EncoderModel, Wan2_2Transformer3DModel)
 from videox_fun.pipeline import Wan2_2I2VPipeline, Wan2_2Pipeline, Wan2_2TI2VPipeline
-from videox_fun.utils import (DiscreteSampling, add_training_precision_args,
+from videox_fun.utils import (get_process_group_handlers, get_validation_scheduler,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng,
+                              DiscreteSampling, add_training_precision_args,
                               compute_grpo_loss, masked_mean,
                               calculate_dimensions,
                               configure_gradient_checkpointing_save_on_cpu,
@@ -757,6 +755,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
             scheduler = FlowMatchEulerDiscreteScheduler(
                 **filter_kwargs(FlowMatchEulerDiscreteScheduler, OmegaConf.to_container(config['scheduler_kwargs']))
             )
+            scheduler = get_validation_scheduler(scheduler, args.validation_flow_shift)
 
             # For the 14B dual-expert model (boundary_type low/high), `transformer3d` is the
             # low noise model and `transformer3d_2` is the high noise model. Both must be passed
@@ -844,7 +843,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                     if start_image is not None:
                         start_image = [start_image]
 
-                    video_length = int((args.video_sample_n_frames - 1) // vae.config.temporal_compression_ratio * vae.config.temporal_compression_ratio) + 1 if args.video_sample_n_frames != 1 else 1
+                    temporal_ratio = vae.config.temporal_compression_ratio
+                    video_length = (args.validation_n_frames - 1) // temporal_ratio * temporal_ratio + 1
                     input_video, input_video_mask, _ = get_image_to_video_latent(start_image, None, video_length=video_length, sample_size=[height, width])
                     sample = pipeline(
                         args.validation_prompts[i],
@@ -856,8 +856,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
 
                         video        = input_video,
                         mask_video   = input_video_mask,
-                        num_inference_steps = 25,
-                        guidance_scale      = 4.5,
+                        num_inference_steps = args.validation_num_inference_steps,
+                        guidance_scale      = args.validation_guidance_scale,
                         boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900),
                     ).videos
 
@@ -872,13 +872,13 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                 else:
                     sample = pipeline(
                         args.validation_prompts[i],
-                        num_frames = args.video_sample_n_frames,
+                        num_frames = args.validation_n_frames,
                         negative_prompt = "bad detailed",
                         height      = height,
                         width       = width,
                         generator   = generator,
-                        num_inference_steps = 25,
-                        guidance_scale      = 4.5,
+                        num_inference_steps = args.validation_num_inference_steps,
+                        guidance_scale      = args.validation_guidance_scale,
                         boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900),
                     ).videos
                     os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
@@ -916,9 +916,6 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
     parser.add_argument(
-        "--input_perturbation", type=float, default=0, help="The scale of input perturbation. Recommended 0.1."
-    )
-    parser.add_argument(
         "--pretrained_model_name_or_path",
         type=str,
         default=None,
@@ -931,12 +928,6 @@ def parse_args():
         default=None,
         required=False,
         help="Revision of pretrained model identifier from huggingface.co/models.",
-    )
-    parser.add_argument(
-        "--variant",
-        type=str,
-        default=None,
-        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
     )
     parser.add_argument(
         "--train_data_dir",
@@ -956,7 +947,7 @@ def parse_args():
     )
     parser.add_argument(
         "--max_train_samples",
-        type=int,
+        type=positive_int,
         default=None,
         help=(
             "For debugging purposes or quicker training, truncate the number of training examples to this "
@@ -983,18 +974,7 @@ def parse_args():
         default="sd-model-finetuned",
         help="The output directory where the model predictions and checkpoints will be written.",
     )
-    parser.add_argument(
-        "--cache_dir",
-        type=str,
-        default=None,
-        help="The directory where the downloaded models and datasets will be stored.",
-    )
     parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
-    parser.add_argument(
-        "--random_flip",
-        action="store_true",
-        help="whether to randomly flip images horizontally",
-    )
     parser.add_argument(
         "--use_came",
         action="store_true",
@@ -1024,6 +1004,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -1092,20 +1073,7 @@ def parse_args():
     parser.add_argument("--adam_weight_decay", type=float, default=1e-2, help="Weight decay to use.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
-    parser.add_argument("--push_to_hub", action="store_true", help="Whether or not to push the model to the Hub.")
     parser.add_argument("--hub_token", type=str, default=None, help="The token to use to push to the Model Hub.")
-    parser.add_argument(
-        "--prediction_type",
-        type=str,
-        default=None,
-        help="The prediction_type that shall be used for training. Choose between 'epsilon' or 'v_prediction' or leave `None`. If left to `None` the default prediction type of the scheduler: `noise_scheduler.config.prediciton_type` is chosen.",
-    )
-    parser.add_argument(
-        "--hub_model_id",
-        type=str,
-        default=None,
-        help="The name of the repository to keep in sync with the local `output_dir`.",
-    )
     parser.add_argument(
         "--logging_dir",
         type=str,
@@ -1160,7 +1128,6 @@ def parse_args():
             ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
         ),
     )
-    parser.add_argument("--noise_offset", type=float, default=0, help="The scale of noise offset.")
     parser.add_argument(
         "--validation_epochs",
         type=int,
@@ -1173,6 +1140,11 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=25, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=4.5, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
     parser.add_argument(
         "--tracker_project_name",
         type=str,
@@ -1182,7 +1154,7 @@ def parse_args():
             " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
         ),
     )
-    
+
     parser.add_argument(
         "--rank",
         type=int,
@@ -1204,9 +1176,6 @@ def parse_args():
         help="Whether to train the text encoder. If set, the text encoder should be float32 precision.",
     )
     parser.add_argument(
-        "--snr_loss", action="store_true", help="Whether or not to use snr_loss."
-    )
-    parser.add_argument(
         "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
     )
     parser.add_argument(
@@ -1226,18 +1195,6 @@ def parse_args():
     )
     parser.add_argument(
         "--training_with_video_token_length", action="store_true", help="The training stage of the model in training.",
-    )
-    parser.add_argument(
-        "--noise_share_in_frames", action="store_true", help="Whether enable noise share in frames."
-    )
-    parser.add_argument(
-        "--noise_share_in_frames_ratio", type=float, default=0.5, help="Noise share ratio.",
-    )
-    parser.add_argument(
-        "--motion_sub_loss", action="store_true", help="Whether enable motion sub loss."
-    )
-    parser.add_argument(
-        "--motion_sub_loss_ratio", type=float, default=0.25, help="The ratio of motion sub loss."
     )
     parser.add_argument(
         "--keep_all_node_same_token_length",
@@ -1363,25 +1320,6 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        "--weighting_scheme",
-        type=str,
-        default="none",
-        choices=["sigma_sqrt", "logit_normal", "mode", "cosmap", "none"],
-        help=('We default to the "none" weighting scheme for uniform sampling and uniform loss'),
-    )
-    parser.add_argument(
-        "--logit_mean", type=float, default=0.0, help="mean to use when using the `'logit_normal'` weighting scheme."
-    )
-    parser.add_argument(
-        "--logit_std", type=float, default=1.0, help="std to use when using the `'logit_normal'` weighting scheme."
-    )
-    parser.add_argument(
-        "--mode_scale",
-        type=float,
-        default=1.29,
-        help="Scale of mode weighting scheme. Only effective when using the `'mode'` as the `weighting_scheme`.",
-    )
-    parser.add_argument(
         "--lora_skip_name",
         type=str,
         default=None,
@@ -1393,7 +1331,7 @@ def parse_args():
         default=None,
         help=("The module is trained in loras. "),
     )
-    
+
     # GRPO specific arguments
     parser.add_argument(
         "--grpo_num_steps",
@@ -1433,14 +1371,6 @@ def parse_args():
         type=float,
         default=0.45,
         help="Max per-step transition noise std when --diffusion_clip is enabled.",
-    )
-    parser.add_argument(
-        "--kl_reward",
-        type=float,
-        default=0.0,
-        help="KL reward coefficient for reward shaping. Per-step KL divergence between learner and ref model "
-             "is subtracted from rewards: adjusted_reward = reward - kl_reward * kl_per_step. "
-             "0 means no KL reward shaping.",
     )
     parser.add_argument(
         "--same_latent",
@@ -1529,6 +1459,14 @@ def parse_args():
         help="JSON string of weights for combining advantages from multiple rewards, e.g., '{\"HPSReward\": 0.5, \"MPSReward\": 0.5}'. If None, use equal weights.",
     )
     parser.add_argument(
+        "--kl_reward",
+        type=float,
+        default=0.0,
+        help="KL reward coefficient for reward shaping. Per-step KL divergence between learner and ref model "
+             "is subtracted from rewards: adjusted_reward = reward - kl_reward * kl_per_step. "
+             "0 means no KL reward shaping.",
+    )
+    parser.add_argument(
         "--frame_sampling_strategy",
         type=str,
         default="random_mid",
@@ -1555,6 +1493,13 @@ def parse_args():
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if args.use_ema:
+        import warnings
+        warnings.warn("--use_ema has no effect in this trainer.", stacklevel=2)
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_sample_n_frames
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
@@ -1643,6 +1588,7 @@ def main():
             multi_reward_weights = {name: multi_reward_weights.get(name, 0.0) / total for name in reward_fn_names}
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         # The GRPO update loop controls accumulation and scales each loss.
         gradient_accumulation_steps=1,
         mixed_precision=args.mixed_precision,
@@ -2070,11 +2016,7 @@ def main():
         )
         group_epoch = train_dataset.video_sample_epoch
 
-    if args.max_train_samples is not None:
-        if args.max_train_samples < 1:
-            raise ValueError('--max_train_samples must be positive')
-        train_dataset.dataset = train_dataset.dataset[:args.max_train_samples]
-        train_dataset.length = len(train_dataset.dataset)
+    limit_train_samples(train_dataset, args.max_train_samples)
 
     def worker_init_fn(worker_id):
         worker_seed = ((args.seed + accelerator.process_index) * 256 + worker_id) % (2**32)
@@ -2407,6 +2349,16 @@ def main():
     effective_train_mode = "normal" if (args.force_t2v and args.train_mode == "ti2v") else args.train_mode
 
     training_start_time = time.time()
+
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, text_encoder, tokenizer,
+                low_transformer3d if args.boundary_type != 'full' else transformer3d, network, args, config,
+                accelerator, weight_dtype, global_step,
+                transformer3d_2=high_transformer3d if args.boundary_type != 'full' else None,
+            )
+        accelerator.wait_for_everyone()
 
     for epoch in range(first_epoch, args.num_train_epochs):
         group_epoch.fill_(epoch)

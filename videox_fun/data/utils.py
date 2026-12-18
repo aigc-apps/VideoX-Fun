@@ -142,6 +142,16 @@ def get_length_to_frame_num(
     return length_to_frame_num
 
 
+def limit_train_samples(dataset, max_train_samples):
+    """Limit the records used by both the dataset and its bucket sampler."""
+    if max_train_samples is None:
+        return
+    if max_train_samples < 1:
+        raise ValueError("--max_train_samples must be positive.")
+    dataset.dataset = dataset.dataset[:max_train_samples]
+    dataset.length = len(dataset.dataset)
+
+
 def tile_batch(batch, token_budget):
     """Repeat complete samples in place when a clip uses a fraction of the pixel budget."""
     batch_size, frames, _, height, width = batch["pixel_values"].shape

@@ -372,6 +372,11 @@ Wan2.2采用了创新的双Transformer架构：
 | `--train_mode` | 训练模式：`normal`（普通T2V）、`i2v`（图生视频）或 `ti2v`（文本图生视频） | `normal` |
 | `--resume_from_checkpoint` | 恢复训练路径，使用 `"latest"` 自动选择最新 checkpoint | None |
 | `--validation_steps` | 每 N 步执行一次验证 | 100 |
+| `--max_train_samples` | 仅使用前 N 条训练样本，未设置时使用全部数据 | 不设置 |
+| `--distributed_timeout` | 分布式进程组超时时间，单位为秒 | 沿用后端默认值 |
+| `--use_ema` | 启用模型权重的指数移动平均 | 默认关闭 |
+| `--ema_decay` | EMA 衰减系数 | 沿用原配置 |
+| `--ema_start_step` | 开始平均前直接复制训练权重的步数 | 0 |
 | `--validation_epochs` | 每 N 个epoch执行一次验证 | 500 |
 | `--validation_prompts` | 验证视频生成的提示词 | `"一只棕色的狗摇着头..."` |
 | `--validation_paths` | 验证 I2V 的参考图像路径（仅 i2v 模式） | `"asset/1.png"` |
@@ -411,6 +416,11 @@ Wan2.2采用了创新的双Transformer架构：
 | 参数 | 说明 | 推荐值 |
 |------|------|--------|
 | `--validation_steps` | 每 N 步执行一次验证 | 100 |
+| `--validation_before_training` | 新训练在第 0 步生成对照样本 | 默认关闭 |
+| `--validation_num_inference_steps` | 验证采样步数 | 25 |
+| `--validation_n_frames` | 验证视频帧数 | 跟随训练帧数 |
+| `--validation_guidance_scale` | 验证时的引导强度 | 4.5 |
+| `--validation_flow_shift` | 验证时单独指定固定的时间步偏移 | 沿用调度器配置 |
 | `--validation_epochs` | 每 N 个epoch执行一次验证 | 500 |
 | `--validation_prompts` | 验证视频生成的提示词 | 英文提示词 |
 | `--validation_paths` | 验证 I2V 的参考图像路径（仅 i2v 模式） | `"asset/1.png"` |

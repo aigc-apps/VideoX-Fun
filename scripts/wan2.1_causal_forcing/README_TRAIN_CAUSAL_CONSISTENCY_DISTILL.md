@@ -197,7 +197,7 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
   --shift=5.0 \
   --discrete_cd_N=48 \
   --guidance_scale=3.0 \
-  --ema_weight=0.99 \
+  --ema_decay=0.99 \
   --ema_start_step=200 \
   --trainable_modules "."
 ```
@@ -262,7 +262,7 @@ bash scripts/wan2.1_causal_forcing/train_causal_consistency_distill.sh
 | `--shift` | `FlowMatchEulerDiscreteScheduler` shift (Causal-Forcing default: 5.0) | 5.0 |
 | `--discrete_cd_N` | Number of discrete timesteps for the consistency schedule | 48 |
 | `--guidance_scale` | CFG guidance scale used by the EMA teacher | 3.0 |
-| `--ema_weight` | EMA decay for the consistency-target generator copy (set <=0 to disable) | 0.99 |
+| `--ema_decay` | EMA decay for the consistency-target generator copy (set <=0 to disable) | 0.99 |
 | `--ema_start_step` | Steps to wait before EMA tracking starts | 200 |
 
 > **How CCD works**: For each training sample, CCD:

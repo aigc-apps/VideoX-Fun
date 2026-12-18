@@ -372,6 +372,11 @@ Wan2.2 adopts an innovative dual-Transformer architecture:
 | `--train_mode` | Training mode: `normal` (T2V), `i2v` (Image-to-Video), or `ti2v` (Text-Image-to-Video) | `normal` |
 | `--resume_from_checkpoint` | Resume training from checkpoint, use `"latest"` to auto-select | None |
 | `--validation_steps` | Run validation every N steps | 100 |
+| `--max_train_samples` | Train on the first N samples. Omit to use all samples | Unset |
+| `--distributed_timeout` | Distributed process group timeout in seconds | Backend default |
+| `--use_ema` | Track an exponential moving average of model weights | Off |
+| `--ema_decay` | EMA decay | Original setting |
+| `--ema_start_step` | Copy live weights for this many steps before averaging | 0 |
 | `--validation_epochs` | Run validation every N epochs | 500 |
 | `--validation_prompts` | Prompts for validation video generation | `"A brown dog shaking its head..."` |
 | `--validation_paths` | Reference image paths for I2V validation (i2v mode only) | `"asset/1.png"` |
@@ -411,6 +416,11 @@ You can configure validation parameters to periodically generate test videos dur
 | Parameter | Description | Recommended Value |
 |-----------|-------------|-------------------|
 | `--validation_steps` | Run validation every N steps | 100 |
+| `--validation_before_training` | Generate reference samples at step 0 of a new run | Off |
+| `--validation_num_inference_steps` | Validation denoising steps | 25 |
+| `--validation_n_frames` | Validation video length in frames | Training length |
+| `--validation_guidance_scale` | Guidance scale for validation | 4.5 |
+| `--validation_flow_shift` | Override the fixed shift for validation only | Scheduler default |
 | `--validation_epochs` | Run validation every N epochs | 500 |
 | `--validation_prompts` | Prompts for validation video generation | English prompts |
 | `--validation_paths` | Reference image paths for I2V validation (i2v mode only) | `"asset/1.png"` |

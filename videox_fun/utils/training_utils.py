@@ -1,5 +1,6 @@
 """Optimizer setup, gradient handling and training precision."""
 
+import argparse
 import functools
 import math
 import os
@@ -9,6 +10,41 @@ from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
+
+
+def positive_int(value):
+    value = int(value)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
+def finite_float(value):
+    value = float(value)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError("must be finite")
+    return value
+
+
+def positive_float(value):
+    value = finite_float(value)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return value
+
+
+def get_process_group_handlers(timeout, *handlers):
+    """Keep Accelerate defaults unless a distributed timeout is requested."""
+    from datetime import timedelta
+
+    from accelerate.utils import InitProcessGroupKwargs
+
+    handlers = list(handlers)
+    if timeout is not None:
+        if timeout < 1:
+            raise ValueError("--distributed_timeout must be positive.")
+        handlers.append(InitProcessGroupKwargs(timeout=timedelta(seconds=timeout)))
+    return handlers
 
 
 @contextmanager
@@ -270,7 +306,8 @@ def create_optimizer(parameters, args, *, learning_rate=None):
             from came_pytorch import CAME
         except ImportError as exc:
             raise ImportError("Please install came_pytorch to use CAME.") from exc
-        return CAME(parameters, lr=lr, betas=(0.9, 0.999, 0.9999), eps=(1e-30, 1e-16))
+        return CAME(parameters, lr=lr, betas=(0.9, 0.999, 0.9999), eps=(1e-30, 1e-16),
+                   weight_decay=args.adam_weight_decay)
     if use_8bit:
         try:
             from bitsandbytes.optim import AdamW8bit

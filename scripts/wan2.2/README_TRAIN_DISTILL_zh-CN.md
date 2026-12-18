@@ -359,6 +359,7 @@ Wan2.2采用了创新的双Transformer架构：
 | `--checkpointing_steps` | 每 N 步保存 checkpoint | 50 |
 | `--learning_rate` | 初始学习率（生成器） | 2e-06 |
 | `--learning_rate_critic` | 初始学习率（判别器） | 2e-06 |
+| `--critic_loss_type` | Critic 损失，`flow` 使用流匹配均方误差，`x0` 使用去噪样本均方误差。切换到 DFD 时保持所选损失。沿用旧版损失切换方式时，在切换步保存完整训练状态，并以 `--critic_loss_type x0` 续训。 | `flow` |
 | `--lr_scheduler` | 学习率调度器 | `constant_with_warmup` |
 | `--lr_warmup_steps` | 学习率预热步数 | 100 |
 | `--seed` | 随机种子 | 42 |

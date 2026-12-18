@@ -306,7 +306,6 @@ Wan2.2采用了创新的双Transformer架构：
 | `--use_8bit_adam` | 使用 8-bit Adam 优化器节省显存 | - |
 | `--use_came` | 使用 CAME 优化器 | - |
 | `--multi_stream` | 使用 CUDA 多流提升性能 | - |
-| `--snr_loss` | 使用 SNR 损失函数 | - |
 | `--weighting_scheme` | Timestep 加权方案：`sigma_sqrt`、`logit_normal`、`mode`、`cosmap`、`none` | `none` |
 | `--motion_sub_loss` | 启用运动子损失以提升时序一致性 | - |
 | `--motion_sub_loss_ratio` | 运动子损失比例 | 0.25 |

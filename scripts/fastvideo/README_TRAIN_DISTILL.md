@@ -245,6 +245,7 @@ accelerate launch --use_deepspeed --deepspeed_config_file config/zero_stage2_con
 | `--checkpointing_steps` | Save checkpoint every N steps | 50 |
 | `--learning_rate` | Initial learning rate (generator) | 2e-06 |
 | `--learning_rate_critic` | Initial learning rate (critic) | 2e-06 |
+| `--critic_loss_type` | Critic loss. Use `flow` for flow matching MSE or `x0` for clean sample MSE. | `flow` |
 | `--lr_scheduler` | Learning rate scheduler | `constant_with_warmup` |
 | `--lr_warmup_steps` | Learning rate warmup steps | 100 |
 | `--seed` | Random seed | 42 |

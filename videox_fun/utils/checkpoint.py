@@ -368,9 +368,10 @@ def prune_lora_exports(output_dir, limit, current_path):
         if os.path.abspath(path) == current:
             continue
         os.unlink(path)
-        compatible = os.path.join(output_dir, f"checkpoint-{step}-compatible_with_comfyui.safetensors")
-        if os.path.isfile(compatible):
-            os.unlink(compatible)
+        for suffix in ("-compatible_with_comfyui", "-ema", "-ema-compatible_with_comfyui"):
+            companion = os.path.join(output_dir, f"checkpoint-{step}{suffix}.safetensors")
+            if os.path.isfile(companion):
+                os.unlink(companion)
 
 
 # Checkpoint configuration and distributed coordination.
@@ -628,17 +629,36 @@ def latest_training_checkpoint(output_dir, owners=None, *, native_names=False):
     return str(max(candidates)[1]) if candidates else None
 
 
-def resolve_resume_checkpoint(value, output_dir, *, save_state):
+def _numbered_training_directories(root):
+    """Yield checkpoint-N directories written by the training scripts."""
+    if not root.is_dir():
+        return
+    for path in root.iterdir():
+        match = re.fullmatch(r"checkpoint-(\d+)", path.name)
+        if match and path.is_dir() and not path.is_symlink():
+            yield int(match.group(1)), path
+
+
+def resolve_resume_checkpoint(value, output_dir, *, save_state, require_fake_score=False):
     """Resolve a training-state directory or a LoRA safetensors checkpoint.
 
     Bare names are relative to ``output_dir``; paths with a directory component
     use normal command-line path semantics. ``latest`` ignores staging paths.
+    With ``require_fake_score``, only checkpoint-N directories are eligible,
+    and the selected directory must include the critic state.
     """
     def match_name(name):
         suffix = ".safetensors"
         is_safetensors = name.endswith(suffix)
         stem = name[:-len(suffix)] if is_safetensors else name
         return _CHECKPOINT_NAME.fullmatch(stem), is_safetensors
+
+    if value == "latest" and require_fake_score:
+        # Never silently resume an older run if the latest critic state is missing.
+        _, latest = max(_numbered_training_directories(Path(output_dir)), default=(None, None))
+        if latest is None:
+            return None, None
+        value = latest.absolute()
 
     if value == "latest":
         if save_state:
@@ -654,16 +674,19 @@ def resolve_resume_checkpoint(value, output_dir, *, save_state):
         return max(candidates, default=(None, None))
 
     expanded = os.path.expanduser(os.fspath(value))
-    is_bare_name = not os.path.isabs(expanded) and not os.path.dirname(expanded)
+    parts = expanded.split(os.sep)
     path = os.path.normpath(expanded)
-    if is_bare_name:
+    # Ignore trailing slashes and dots without losing an explicit "./" prefix.
+    if parts[0] not in ("", os.curdir) and all(part in ("", os.curdir) for part in parts[1:]):
         path = os.path.join(output_dir, path)
     match, is_safetensors = match_name(os.path.basename(path))
-    if not match:
+    if not match or (require_fake_score and not os.path.basename(path).startswith("checkpoint-")):
         raise ValueError(f"Invalid checkpoint name: {path}")
     exists = (not is_safetensors and os.path.isdir(path)) if save_state else (os.path.isfile(path) or os.path.isdir(path))
     if not exists:
         raise FileNotFoundError(f"Checkpoint does not exist or has the wrong type: {path}")
+    if require_fake_score and not (Path(path) / "fake_score").is_dir():
+        raise FileNotFoundError(f"Missing fake_score training state in {path}. Choose a complete checkpoint.")
     return int(match.group(1)), path
 
 
@@ -2480,13 +2503,14 @@ def save_peft_adapter(directory, state, alpha, *, ema=False):
                state, alpha, compatible_metadata={"format": "pt"})
 
 
-def _save_adapter_state(accelerator, args, model, state, directory):
-    path = directory / "lora_diffusion_pytorch_model.safetensors"
+def _save_adapter_state(accelerator, args, model, state, directory, *, ema=False):
+    name = "lora_diffusion_pytorch_model_ema" if ema else "lora_diffusion_pytorch_model"
+    path = directory / f"{name}.safetensors"
     if getattr(args, "use_peft_lora", False):
         from peft import get_peft_model_state_dict
 
         adapter = get_peft_model_state_dict(accelerator.unwrap_model(model), state)
-        compatible_path = directory / "lora_diffusion_pytorch_model_compatible_with_comfyui.safetensors"
+        compatible_path = directory / f"{name}_compatible_with_comfyui.safetensors"
     else:
         adapter = {k.replace("network.", ""): v for k, v in state.items() if "network" in k}
     adapter = {k: v.float() if v.is_floating_point() else v for k, v in adapter.items()}
@@ -2577,7 +2601,12 @@ def register_ema_hooks(
         path = os.path.join(input_dir, subfolder)
         if isinstance(ema_model, LORAFSDPEMA):
             rank = accelerator.process_index
+            ema_model.reset_after_resume = False
             if not ema_model.load_shards(input_dir, rank):
+                if optional and not any(Path(input_dir).glob("lora_ema_shadow.rank*.pt")):
+                    # Legacy adapter checkpoints have no shadow. Reset after Accelerate restores the model.
+                    ema_model.reset_after_resume = True
+                    return
                 raise FileNotFoundError(f"Missing LoRA EMA shard for rank {rank} in {input_dir}.")
         elif isinstance(ema_model, FSDPEMA):
             ema_model.load_pretrained(path)
@@ -2643,6 +2672,12 @@ def register_checkpoint_hooks(
                     _save_adapter_state(owner, args, model, state, directory)
                 if not sharded and not args.use_deepspeed:
                     weights.clear()
+            if ema_model is not None and owner is accelerator:
+                # Gather on every rank, then restore the live parameters before saving optimizer state.
+                with ema_model.average_parameters():
+                    ema_state = owner.get_state_dict(model, unwrap=True)
+                    if owner.is_main_process:
+                        _save_adapter_state(owner, args, model, ema_state, directory, ema=True)
         elif sharded:
             _save_sharded_model(owner, models[-1], directory / subfolder if save_config else directory,
                                 weight_dtype, save_config=save_config)
@@ -2683,7 +2718,7 @@ def register_checkpoint_hooks(
     if ema_model is not None:
         register_ema_hooks(
             accelerator, ema_model, model_cls=model_cls, subfolder=f"{subfolder}_ema",
-            load_kwargs={"low_cpu_mem_usage": True, **(ema_kwargs or {})},
+            load_kwargs={"low_cpu_mem_usage": True, **(ema_kwargs or {})}, optional=is_lora,
         )
 
 
@@ -2705,34 +2740,37 @@ def register_reward_lora_hooks(accelerator, args, *, get_network, save_weights_o
     register_checkpoint_hooks(accelerator, args, save_model_fn=save_adapter, load_model_fn=load_adapter)
 
 
-def defer_checkpoint_cleanup(accelerator, args):
+def defer_checkpoint_cleanup(accelerator, args, *, exclude=None, require_fake_score=False):
     """Queue only numbered training directories. Publish the new state before removal."""
     limit = args.checkpoints_total_limit
     if limit is None:
         return
     if limit < 1:
         raise ValueError("checkpoints_total_limit must be at least 1")
-    root = Path(args.output_dir)
-    if not root.is_dir():
-        return
+    exclude = Path(exclude) if exclude is not None else None
     checkpoints = []
-    for path in root.iterdir():
-        match = re.fullmatch(r"checkpoint-(\d+)", path.name)
-        if match and not path.is_symlink() and path.is_dir():
-            checkpoints.append((int(match.group(1)), path))
+    for step, path in _numbered_training_directories(Path(args.output_dir)):
+        if path == exclude:
+            continue
+        if require_fake_score and not (path / "fake_score").is_dir():
+            continue
+        checkpoints.append((step, path))
     for _, path in sorted(checkpoints)[:max(0, len(checkpoints) - limit + 1)]:
         accelerator.defer_checkpoint_removal(path)
 
 
 def save_checkpoint(
     accelerator, args, global_step, *, fake_score=None, lora_model=None,
-    fake_lora_model=None, weight_dtype=None,
+    fake_lora_model=None, weight_dtype=None, lora_ema=None,
 ):
     """Save a standalone adapter or a resumable training state, including the DMD critic."""
     path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
     if lora_model is not None and not args.save_state:
         os.makedirs(args.output_dir, exist_ok=True)
         _export_lora(accelerator, args, lora_model, path, weight_dtype)
+        if lora_ema is not None:
+            with lora_ema.average_parameters():
+                _export_lora(accelerator, args, lora_model, f"{path}-ema", weight_dtype)
         if fake_score is not None:
             _export_lora(fake_score, args, fake_lora_model, f"{path}-fake_score", weight_dtype)
         return f"{path}.safetensors"

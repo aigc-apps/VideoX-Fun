@@ -38,6 +38,7 @@ from accelerate.logging import get_logger
 from accelerate.state import AcceleratorState
 from accelerate.utils import ProjectConfiguration, set_seed
 from diffusers import DDIMScheduler, FlowMatchEulerDiscreteScheduler
+from diffusers.training_utils import EMAModel
 from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version, deprecate, is_wandb_available
 from diffusers.utils.torch_utils import is_compiled_module
@@ -55,7 +56,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512, ImageVideoSampler,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512, ImageVideoSampler,
                              RandomSampler, TextDataset)
 from videox_fun.dist import set_multi_gpus_devices, shard_model
 from videox_fun.models import (AutoencoderKL, AutoProcessor, AutoTokenizer,
@@ -64,10 +66,15 @@ from videox_fun.models import (AutoencoderKL, AutoProcessor, AutoTokenizer,
                                Qwen3ForCausalLM, QwenImageTransformer2DModel,
                                ZImageTransformer2DModel)
 from videox_fun.pipeline import ZImagePipeline
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (FSDPEMA, ema_scope, get_process_group_handlers,
+                              get_validation_scheduler,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng, update_ema,
+                              add_training_precision_args,
                               defer_checkpoint_cleanup, register_checkpoint_hooks,
                               resume_from_checkpoint, save_checkpoint,
-                              compute_dmd_loss, compute_mse_loss,
+                              add_flow_noise, convert_flow_pred_to_x0,
+                              compute_dmd_loss, compute_flow_matching_loss, compute_mse_loss,
                               DiscreteSampling, PauseAwareTqdm,
                               RectifiedFlow_TrigFlowWrapper,
                               build_trainable_optimizer_groups,
@@ -177,6 +184,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, accelerato
                 args.pretrained_model_name_or_path, 
                 subfolder="scheduler"
             )
+            scheduler = get_validation_scheduler(scheduler, args.validation_flow_shift)
             pipeline = ZImagePipeline(
                 vae=vae, 
                 text_encoder=text_encoder,
@@ -200,8 +208,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, accelerato
                     height      = args.image_sample_size,
                     width       = args.image_sample_size,
                     generator   = generator,
-                    guidance_scale = 0,
-                    num_inference_steps = len(args.denoising_step_indices_list),
+                    guidance_scale = args.validation_guidance_scale,
+                    num_inference_steps = args.validation_num_inference_steps or len(args.denoising_step_indices_list),
                 ).images
                 os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
                 image = sample[0].save(
@@ -233,9 +241,6 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, accelerato
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
     parser.add_argument(
-        "--input_perturbation", type=float, default=0, help="The scale of input perturbation. Recommended 0.1."
-    )
-    parser.add_argument(
         "--pretrained_model_name_or_path",
         type=str,
         default=None,
@@ -248,12 +253,6 @@ def parse_args():
         default=None,
         required=False,
         help="Revision of pretrained model identifier from huggingface.co/models.",
-    )
-    parser.add_argument(
-        "--variant",
-        type=str,
-        default=None,
-        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
     )
     parser.add_argument(
         "--train_data_dir",
@@ -271,15 +270,7 @@ def parse_args():
             "A csv containing the training data. "
         ),
     )
-    parser.add_argument(
-        "--max_train_samples",
-        type=int,
-        default=None,
-        help=(
-            "For debugging purposes or quicker training, truncate the number of training examples to this "
-            "value if set."
-        ),
-    )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         "--validation_prompts",
         type=str,
@@ -300,18 +291,7 @@ def parse_args():
         default="sd-model-finetuned",
         help="The output directory where the model predictions and checkpoints will be written.",
     )
-    parser.add_argument(
-        "--cache_dir",
-        type=str,
-        default=None,
-        help="The directory where the downloaded models and datasets will be stored.",
-    )
     parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
-    parser.add_argument(
-        "--random_flip",
-        action="store_true",
-        help="whether to randomly flip images horizontally",
-    )
     parser.add_argument(
         "--use_came",
         action="store_true",
@@ -341,6 +321,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -362,6 +343,10 @@ def parse_args():
         type=float,
         default=None,
         help="Learning rate for selected modules (default: half each model learning rate).",
+    )
+    parser.add_argument(
+        "--critic_loss_type", type=str, default="flow", choices=["flow", "x0"],
+        help="Train the fake score with flow matching MSE (flow) or clean sample MSE (x0).",
     )
     parser.add_argument(
         "--learning_rate_critic",
@@ -405,6 +390,8 @@ def parse_args():
         ),
     )
     parser.add_argument("--use_ema", action="store_true", help="Whether to use EMA model.")
+    parser.add_argument("--ema_decay", type=float, default=0.99, help="EMA decay. Omit to keep the default for this trainer.")
+    parser.add_argument("--ema_start_step", type=int, default=0, help="Copy live weights for this many steps before averaging.")
     parser.add_argument(
         "--non_ema_revision",
         type=str,
@@ -428,20 +415,7 @@ def parse_args():
     parser.add_argument("--adam_weight_decay", type=float, default=1e-2, help="Weight decay to use.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
-    parser.add_argument("--push_to_hub", action="store_true", help="Whether or not to push the model to the Hub.")
     parser.add_argument("--hub_token", type=str, default=None, help="The token to use to push to the Model Hub.")
-    parser.add_argument(
-        "--prediction_type",
-        type=str,
-        default=None,
-        help="The prediction_type that shall be used for training. Choose between 'epsilon' or 'v_prediction' or leave `None`. If left to `None` the default prediction type of the scheduler: `noise_scheduler.config.prediciton_type` is chosen.",
-    )
-    parser.add_argument(
-        "--hub_model_id",
-        type=str,
-        default=None,
-        help="The name of the repository to keep in sync with the local `output_dir`.",
-    )
     parser.add_argument(
         "--logging_dir",
         type=str,
@@ -499,7 +473,6 @@ def parse_args():
             ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
         ),
     )
-    parser.add_argument("--noise_offset", type=float, default=0, help="The scale of noise offset.")
     parser.add_argument(
         "--validation_epochs",
         type=int,
@@ -512,6 +485,10 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=None, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=0.0, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
     parser.add_argument(
         "--tracker_project_name",
         type=str,
@@ -521,10 +498,7 @@ def parse_args():
             " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
         ),
     )
-    
-    parser.add_argument(
-        "--snr_loss", action="store_true", help="Whether or not to use snr_loss."
-    )
+
     parser.add_argument(
         "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
     )
@@ -541,16 +515,16 @@ def parse_args():
         "--random_hw_adapt", action="store_true", help="Whether enable random adapt height and width in datasets."
     )
     parser.add_argument(
-        "--token_sample_size",
-        type=int,
-        default=512,
-        help="Sample size of the token.",
-    )
-    parser.add_argument(
         "--train_sampling_steps",
         type=int,
         default=1000,
         help="Run train_sampling_steps.",
+    )
+    parser.add_argument(
+        "--token_sample_size",
+        type=int,
+        default=512,
+        help="Sample size of the token.",
     )
     parser.add_argument(
         "--video_sample_size",
@@ -602,25 +576,6 @@ def parse_args():
     parser.add_argument(
         "--low_vram", action="store_true", help="Whether enable low_vram mode."
     )
-    parser.add_argument(
-        "--weighting_scheme",
-        type=str,
-        default="none",
-        choices=["sigma_sqrt", "logit_normal", "mode", "cosmap", "none"],
-        help=('We default to the "none" weighting scheme for uniform sampling and uniform loss'),
-    )
-    parser.add_argument(
-        "--logit_mean", type=float, default=0.0, help="mean to use when using the `'logit_normal'` weighting scheme."
-    )
-    parser.add_argument(
-        "--logit_std", type=float, default=1.0, help="std to use when using the `'logit_normal'` weighting scheme."
-    )
-    parser.add_argument(
-        "--mode_scale",
-        type=float,
-        default=1.29,
-        help="Scale of mode weighting scheme. Only effective when using the `'mode'` as the `weighting_scheme`.",
-    )
 
     parser.add_argument(
         "--use_trigflow",
@@ -632,11 +587,6 @@ def parse_args():
         type=float,
         default=80.0,
         help="The max value of sigma in trigflow.",
-    )
-    parser.add_argument(
-        "--randomize_step_indices",
-        action="store_true",
-        help="whether to use randomize timesteps indices in training.",
     )
     parser.add_argument(
         "--gen_update_interval",
@@ -662,9 +612,20 @@ def parse_args():
         default=[1000, 875, 750, 625, 500, 375, 250, 125],
         help="The denoising step list.",
     )
+    parser.add_argument(
+        "--randomize_step_indices",
+        action="store_true",
+        help="whether to use randomize timesteps indices in training.",
+    )
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if not 0 <= args.ema_decay < 1:
+        parser.error("--ema_decay must be in [0, 1).")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     parse_trainable_module_learning_rates(args, parser)
@@ -702,6 +663,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -710,6 +672,7 @@ def main():
     accelerator.videox_checkpoint_all_ranks = True
     initialize_training_seed(args, accelerator)
     accelerator_fake_score_transformer3d = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -954,6 +917,7 @@ def main():
     train_dataset = TextDataset(
         args.train_data_meta
     )
+    limit_train_samples(train_dataset, args.max_train_samples)
 
     def worker_init_fn(_seed):
         _seed = _seed * 256
@@ -1029,6 +993,23 @@ def main():
     )
 
     # Prepare everything with our `accelerator`.
+    ema_generator = None
+    if args.use_ema:
+        if zero_stage == 3:
+            raise NotImplementedError("DeepSpeed ZeRO-3 does not support generator EMA.")
+        if args.use_fsdp:
+            ema_module = ZImageTransformer2DModel.from_config(generator_transformer3d.config)
+            ema_generator = FSDPEMA(
+                ema_module, source=generator_transformer3d, accelerator=accelerator,
+                fsdp_plugin=fsdp_plugin, decay=args.ema_decay,
+            )
+        else:
+            ema_generator = EMAModel(
+                generator_transformer3d.parameters(), decay=args.ema_decay,
+                model_cls=ZImageTransformer2DModel, model_config=generator_transformer3d.config,
+            )
+            ema_generator.to(device=accelerator.device, dtype=torch.float32)
+
     generator_transformer3d, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
         generator_transformer3d, optimizer, train_dataloader, lr_scheduler
     )
@@ -1089,7 +1070,7 @@ def main():
     register_checkpoint_hooks(
         accelerator, args, sampler=batch_sampler.sampler, get_epoch=lambda: epoch,
         sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
-        model_cls=ZImageTransformer2DModel,
+        model_cls=ZImageTransformer2DModel, ema_model=ema_generator,
         fake_score=accelerator_fake_score_transformer3d,
     )
     global_step, first_epoch = resume_from_checkpoint(
@@ -1116,167 +1097,46 @@ def main():
     idx_sampling = DiscreteSampling(args.train_sampling_steps, uniform_sampling=args.uniform_sampling)
 
     # TrigFlow Mode
-    scaling = RectifiedFlow_TrigFlowWrapper(1, args.train_sampling_steps)
+    scaling = RectifiedFlow_TrigFlowWrapper(1, args.train_sampling_steps) if args.use_trigflow else None
     sample_trigflow_timesteps_D = partial(
         sample_trigflow_timesteps,
         P_mean=0.0,
         P_std=1.6
     )
 
-    def denoise(model, xt, timestep, prompt_embeds, noise_scheduler=None, trigflow_scaling=None, multiply_c_in=True):
-        """
-        Unified denoise function supporting both TrigFlow and Rectified Flow
-        
-        Args:
-            model: Diffusion model
-            xt: Noised input (B, C, T, H, W) or (B, C, H, W)
-            timestep: Timesteps (B,) or (B, 1)
-            prompt_embeds: Text condition embeddings
-            noise_scheduler: Noise scheduler (required for Rectified Flow)
-            trigflow_scaling: TrigFlow scaling function (required for TrigFlow)
-            multiply_c_in: Whether to multiply c_in with input (TrigFlow only)
-        
-        Returns:
-            x0_pred: Predicted clean data
-            flow_pred: Predicted velocity/flow field
-        """
-        use_trigflow = getattr(args, 'use_trigflow', False)
-        original_dtype = xt.dtype
-        device = xt.device
-        
-        if use_trigflow:
-            # TrigFlow path
-            if trigflow_scaling is None:
-                raise ValueError("trigflow_scaling is required when using trigflow")
-            
-            ndim = xt.ndim
-            trigflow_t = timestep
-            
-            if trigflow_t.ndim == 1:
-                trigflow_t = trigflow_t.view(-1, 1)
-            
-            if ndim == 4:
-                trigflow_t_expanded = trigflow_t.view(-1, 1, 1, 1)
-            elif ndim == 5:
-                trigflow_t_expanded = trigflow_t.view(-1, 1, 1, 1, 1)
-            else:
-                raise ValueError(f"Expected 4D or 5D input, got {ndim}D tensor.")
-            
-            # Get TrigFlow preconditioning coefficients
-            c_skip, c_out, c_in, c_noise = trigflow_scaling(trigflow_t_expanded)
-            
-            # Precondition input
-            if multiply_c_in:
-                model_input = (xt * c_in).to(xt.dtype)
-            else:
-                model_input = xt.to(xt.dtype)
+    def denoise(model, xt, timestep, prompt_embeds, multiply_c_in=True):
+        if xt.ndim not in (4, 5):
+            raise ValueError(f"Expected 4D or 5D input, got {xt.ndim}D tensor.")
 
-            timestep_normalized = c_noise.squeeze(1).squeeze(1).squeeze(1).squeeze(1)
-            
-            # Model inference
-            model_output = model(
-                x=model_input,
-                cap_feats=prompt_embeds,
-                t=(1000 - timestep_normalized) / 1000,
-            )[0]
-            
-            flow_pred = -model_output.double()
-            
-            # EDM-style x0 reconstruction
+        if scaling is not None:
+            t = timestep.reshape(-1, *([1] * (xt.ndim - 1)))
+            c_skip, c_out, c_in, c_noise = scaling(t)
+            model_input = (xt * c_in).to(xt.dtype) if multiply_c_in else xt
+            model_timestep = c_noise.flatten()
+        else:
+            model_input = xt
+            model_timestep = timestep.to(device=xt.device, dtype=torch.float64).reshape(-1)
+
+        # Z-Image uses the reverse time convention and predicts the negative flow.
+        model_output = model(
+            x=model_input, cap_feats=prompt_embeds, t=(1000 - model_timestep) / 1000,
+        )[0]
+        flow_pred = -model_output.double()
+        if scaling is not None:
             x0_pred = c_skip * xt + c_out * flow_pred
-            
         else:
-            # Rectified Flow path
-            if noise_scheduler is None:
-                raise ValueError("scheduler is required for Rectified Flow")
-            
-            xt_double = xt.double()
-            timestep = timestep.to(device).double()
-            
-            timesteps = noise_scheduler.timesteps.to(device).double()
-            sigmas = noise_scheduler.sigmas.to(device).double()
-            timestep_id = torch.argmin((timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-            sigma_t = sigmas[timestep_id]
-            
-            ndim = xt.ndim
-            if ndim == 4:
-                sigma_t_expanded = sigma_t.view(-1, 1, 1, 1)
-            elif ndim == 5:
-                sigma_t_expanded = sigma_t.view(-1, 1, 1, 1, 1)
-            else:
-                raise ValueError(f"Expected 4D or 5D input, got {ndim}D tensor.")
-            
-            model_output = model(
-                x=xt,
-                cap_feats=prompt_embeds,
-                t=(1000 - timestep) / 1000,
-            )[0]
-            
-            flow_pred = -model_output.double()
-            
-            x0_pred = xt_double - sigma_t_expanded * flow_pred
-        
-        return x0_pred.to(original_dtype), flow_pred
-
-    def add_noise(x0, noise, timesteps, noise_scheduler=None):
-        """
-        Unified add noise function supporting both TrigFlow and Rectified Flow
-        
-        Args:
-            x0: Clean data
-            noise: Gaussian noise
-            timesteps: Timesteps
-        
-        Returns:
-            xt: Noised data
-        """
-        use_trigflow = getattr(args, 'use_trigflow', False)
-        
-        if use_trigflow:
-            # TrigFlow path: xt = cos(t) * x0 + sin(t) * noise
-            trigflow_t = timesteps
-            ndim = x0.ndim
-            
-            if trigflow_t.ndim == 1:
-                trigflow_t = trigflow_t.view(-1, 1)
-            
-            if ndim == 4:
-                trigflow_t_expanded = trigflow_t.view(-1, 1, 1, 1)
-            elif ndim == 5:
-                trigflow_t_expanded = trigflow_t.view(-1, 1, 1, 1, 1)
-            else:
-                raise ValueError(f"Expected 4D or 5D input, got {ndim}D tensor.")
-            
-            cos_t = torch.cos(trigflow_t_expanded)
-            sin_t = torch.sin(trigflow_t_expanded)
-            
-            return cos_t * x0 + sin_t * noise
-        
-        else:
-            # Rectified Flow path: xt = (1 - sigma) * x0 + sigma * noise
-            if noise_scheduler is None:
-                raise ValueError("noise_scheduler are required for Rectified Flow")
-            
-            def get_sigmas(timesteps, n_dim=4, dtype=torch.float32):
-                sigmas = noise_scheduler.sigmas.to(device=accelerator.device, dtype=dtype)
-                schedule_timesteps = noise_scheduler.timesteps.to(accelerator.device)
-                timesteps = timesteps.to(accelerator.device)
-
-                step_indices = [
-                    torch.argmin(torch.abs(schedule_timesteps - t)).item()
-                    for t in timesteps
-                ]
-                step_indices = torch.tensor(step_indices, device=accelerator.device)
-                sigma = sigmas[step_indices].flatten()
-
-                while len(sigma.shape) < n_dim:
-                    sigma = sigma.unsqueeze(-1)
-                return sigma
-            
-            sigmas = get_sigmas(timesteps, n_dim=x0.ndim, dtype=x0.dtype)
-            return (1.0 - sigmas) * x0 + sigmas * noise
+            x0_pred = convert_flow_pred_to_x0(noise_scheduler, flow_pred, xt, model_timestep)
+        return x0_pred.to(xt.dtype), flow_pred
 
     epoch = first_epoch
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, text_encoder, tokenizer, generator_transformer3d, args, accelerator, weight_dtype,
+                global_step,
+            )
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         train_dmd_loss = 0.0
         # Number of generator backward contributions since the last log flush; the
@@ -1434,9 +1294,7 @@ def main():
                                     xt=generator_noise,
                                     timestep=current_t,
                                     prompt_embeds=prompt_embeds,
-                                    noise_scheduler=noise_scheduler,
-                                    trigflow_scaling=scaling,
-                                    multiply_c_in=False if index == 0 else True,
+                                    multiply_c_in=index != 0,
                                 )
                             
                             if is_final_step:
@@ -1445,11 +1303,12 @@ def main():
                             # Add noise for next step
                             if index < num_denoising_steps - 1:
                                 next_t = denoising_step_list[index + 1].expand(bsz).to(accelerator.device)
-                                generator_noise = add_noise(
+                                generator_noise = add_flow_noise(
                                     generator_pred,
                                     torch.randn(generator_pred.shape, dtype=generator_pred.dtype, device=generator_pred.device, generator=torch_rng),
                                     next_t,
-                                    noise_scheduler=noise_scheduler
+                                    noise_scheduler=noise_scheduler,
+                                    use_trigflow=args.use_trigflow,
                                 )
                         
                     if getattr(args, 'use_trigflow', False):
@@ -1460,11 +1319,12 @@ def main():
                         generator_timestep = noise_scheduler.timesteps[indices].to(device=accelerator.device)
 
                     # Add noise to generated samples
-                    generator_denoised_input = add_noise(
+                    generator_denoised_input = add_flow_noise(
                         generator_pred,
                         torch.randn(generator_pred.shape, dtype=generator_pred.dtype, device=generator_pred.device, generator=torch_rng),
                         generator_timestep,
-                        noise_scheduler=noise_scheduler
+                        noise_scheduler=noise_scheduler,
+                        use_trigflow=args.use_trigflow,
                     ).detach().to(accelerator.device, dtype=weight_dtype)
 
                     # Compute fake score
@@ -1474,8 +1334,6 @@ def main():
                             xt=generator_denoised_input,
                             timestep=generator_timestep,
                             prompt_embeds=prompt_embeds,
-                            noise_scheduler=noise_scheduler,
-                            trigflow_scaling=scaling
                         )
 
                         if args.fake_guidance_scale != 0.0:
@@ -1484,8 +1342,6 @@ def main():
                                 xt=generator_denoised_input,
                                 timestep=generator_timestep,
                                 prompt_embeds=neg_prompt_embeds,
-                                noise_scheduler=noise_scheduler,
-                                trigflow_scaling=scaling
                             )
                             fake_score_main = fake_score_main_uncond + (
                                 fake_score_main_cond - fake_score_main_uncond
@@ -1499,8 +1355,6 @@ def main():
                             xt=generator_denoised_input,
                             timestep=generator_timestep,
                             prompt_embeds=prompt_embeds,
-                            noise_scheduler=noise_scheduler,
-                            trigflow_scaling=scaling
                         )
 
                         if args.real_guidance_scale != 0.0:
@@ -1509,8 +1363,6 @@ def main():
                                 xt=generator_denoised_input,
                                 timestep=generator_timestep,
                                 prompt_embeds=neg_prompt_embeds,
-                                noise_scheduler=noise_scheduler,
-                                trigflow_scaling=scaling
                             )
 
                             real_score_main = real_score_main_uncond + (
@@ -1537,6 +1389,8 @@ def main():
                     if accelerator.sync_gradients:
                         accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
                     optimizer.step()
+                    if ema_generator is not None and accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
+                        update_ema(ema_generator, generator_transformer3d.parameters(), global_step, args.ema_start_step)
                     lr_scheduler.step()
                     optimizer.zero_grad()
                     
@@ -1561,9 +1415,7 @@ def main():
                                 xt=fake_score_critic_noise,
                                 timestep=current_t,
                                 prompt_embeds=prompt_embeds,
-                                noise_scheduler=noise_scheduler,
-                                trigflow_scaling=scaling,
-                                multiply_c_in=False if index == 0 else True,
+                                multiply_c_in=index != 0,
                             )
                             
                             if is_final_step:
@@ -1571,11 +1423,12 @@ def main():
 
                             if index < num_denoising_steps - 1:
                                 next_t = denoising_step_list[index + 1].expand(bsz).to(accelerator.device)
-                                fake_score_critic_noise = add_noise(
+                                fake_score_critic_noise = add_flow_noise(
                                     fake_score_denoised_pred,
                                     torch.randn(fake_score_denoised_pred.shape, dtype=fake_score_denoised_pred.dtype, device=fake_score_denoised_pred.device, generator=torch_rng),
                                     next_t,
-                                    noise_scheduler=noise_scheduler
+                                    noise_scheduler=noise_scheduler,
+                                    use_trigflow=args.use_trigflow,
                                 )
 
                 # Sample timesteps for critic
@@ -1587,47 +1440,34 @@ def main():
                     critic_timestep = noise_scheduler.timesteps[indices].to(device=accelerator.device)
                 critic_noise = torch.randn(fake_score_denoised_pred.shape, dtype=fake_score_denoised_pred.dtype, device=fake_score_denoised_pred.device, generator=torch_rng)
 
-                fake_score_denoised_input = add_noise(
+                fake_score_denoised_input = add_flow_noise(
                     fake_score_denoised_pred,
                     critic_noise,
                     critic_timestep,
-                    noise_scheduler=noise_scheduler
+                    noise_scheduler=noise_scheduler,
+                    use_trigflow=args.use_trigflow,
                 )
 
                 with torch.cuda.amp.autocast(dtype=weight_dtype), torch.cuda.device(device=accelerator.device):
-                    fake_score_pred, _ = denoise(
+                    fake_score_pred, fake_score_flow = denoise(
                         model=fake_score_transformer3d,
                         xt=fake_score_denoised_input,
                         timestep=critic_timestep,
                         prompt_embeds=prompt_embeds,
-                        noise_scheduler=noise_scheduler,
-                        trigflow_scaling=scaling
                     )
 
-                # Compute weighting based on sin(t) (following rCM)
-                if getattr(args, 'use_trigflow', False):
-                    ndim = fake_score_denoised_input.ndim
-                    if critic_timestep.ndim == 1:
-                        critic_timestep_view = critic_timestep.view(-1, 1)
-                    else:
-                        critic_timestep_view = critic_timestep
-                    
-                    if ndim == 4:
-                        critic_t_expanded = critic_timestep_view.view(-1, 1, 1, 1)
-                    elif ndim == 5:
-                        critic_t_expanded = critic_timestep_view.view(-1, 1, 1, 1, 1)
-                    
-                    sin_t = torch.sin(critic_t_expanded)
-                    weighting = 1.0 / (sin_t ** 2 + 1e-8)
+                if args.critic_loss_type == "flow":
+                    denoising_loss = compute_flow_matching_loss(
+                        fake_score_flow, critic_noise - fake_score_denoised_pred,
+                    )
                 else:
+                    # Keep the rCM weighting for the TrigFlow clean sample objective.
                     weighting = None
-                
-                denoising_loss = compute_mse_loss(
-                    fake_score_pred, 
-                    fake_score_denoised_pred,
-                    weighting=weighting
-                )
-        
+                    if args.use_trigflow:
+                        t = critic_timestep.reshape(-1, *([1] * (fake_score_pred.ndim - 1)))
+                        weighting = 1.0 / (torch.sin(t).square() + 1e-8)
+                    denoising_loss = compute_mse_loss(fake_score_pred, fake_score_denoised_pred, weighting)
+
                 avg_denoising_loss = accelerator_fake_score_transformer3d.gather(denoising_loss.repeat(args.train_batch_size)).mean()
                 train_denoising_loss += avg_denoising_loss.item() / args.gradient_accumulation_steps
             
@@ -1677,8 +1517,8 @@ def main():
                             torch.cuda.ipc_collect()
                         logger.info(f"Saved state to {save_path}")
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
-                    with progress_bar.paused():
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                    with progress_bar.paused(), ema_scope(ema_generator, generator_transformer3d.parameters()):
                         log_validation(
                             vae,
                             text_encoder,
@@ -1697,7 +1537,7 @@ def main():
                 break
 
         if args.validation_prompts is not None and epoch % args.validation_epochs == 0:
-            with progress_bar.paused():
+            with progress_bar.paused(), ema_scope(ema_generator, generator_transformer3d.parameters()):
                 log_validation(
                     vae,
                     text_encoder,

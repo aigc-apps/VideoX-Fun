@@ -59,7 +59,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoDataset, ImageVideoSampler,
                              RandomSampler, crop_video_batch,
@@ -72,7 +73,11 @@ from videox_fun.models import (AutoencoderKLHunyuanVideo, CLIPImageProcessor,
                                LlamaTokenizerFast,
                                LlavaForConditionalGeneration)
 from videox_fun.pipeline import HunyuanVideoPipeline
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (LORAFSDPEMA, ema_scope, get_process_group_handlers,
+                              get_validation_scheduler,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng, update_ema,
+                              add_training_precision_args,
                               defer_checkpoint_cleanup, register_checkpoint_hooks,
                               resume_from_checkpoint, save_checkpoint,
                               DiscreteSampling, PauseAwareTqdm,
@@ -107,6 +112,7 @@ def log_validation(vae, text_encoder, text_encoder_2, tokenizer, tokenizer_2, tr
                 args.pretrained_model_name_or_path, 
                 subfolder="scheduler"
             )
+            scheduler = get_validation_scheduler(scheduler, args.validation_flow_shift)
 
             if args.train_mode != "normal":
                 raise NotImplementedError("train_mode is not implemented")
@@ -135,12 +141,13 @@ def log_validation(vae, text_encoder, text_encoder_2, tokenizer, tokenizer_2, tr
                 else:
                     sample = pipeline(
                         args.validation_prompts[i],
-                        num_frames = args.video_sample_n_frames,
+                        num_frames = args.validation_n_frames,
                         negative_prompt = "bad detailed",
                         height      = args.video_sample_size,
                         width       = args.video_sample_size,
                         generator   = generator,
-                        num_inference_steps = 25,
+                        guidance_scale = args.validation_guidance_scale,
+                        num_inference_steps = args.validation_num_inference_steps,
                     ).videos
                     os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
                     save_videos_grid(
@@ -250,9 +257,6 @@ def _expand_input_ids_with_image_tokens(
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
     parser.add_argument(
-        "--input_perturbation", type=float, default=0, help="The scale of input perturbation. Recommended 0.1."
-    )
-    parser.add_argument(
         "--pretrained_model_name_or_path",
         type=str,
         default=None,
@@ -265,12 +269,6 @@ def parse_args():
         default=None,
         required=False,
         help="Revision of pretrained model identifier from huggingface.co/models.",
-    )
-    parser.add_argument(
-        "--variant",
-        type=str,
-        default=None,
-        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
     )
     parser.add_argument(
         "--train_data_dir",
@@ -288,15 +286,7 @@ def parse_args():
             "A csv containing the training data. "
         ),
     )
-    parser.add_argument(
-        "--max_train_samples",
-        type=int,
-        default=None,
-        help=(
-            "For debugging purposes or quicker training, truncate the number of training examples to this "
-            "value if set."
-        ),
-    )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         "--validation_prompts",
         type=str,
@@ -310,18 +300,7 @@ def parse_args():
         default="sd-model-finetuned",
         help="The output directory where the model predictions and checkpoints will be written.",
     )
-    parser.add_argument(
-        "--cache_dir",
-        type=str,
-        default=None,
-        help="The directory where the downloaded models and datasets will be stored.",
-    )
     parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
-    parser.add_argument(
-        "--random_flip",
-        action="store_true",
-        help="whether to randomly flip images horizontally",
-    )
     parser.add_argument(
         "--use_came",
         action="store_true",
@@ -351,6 +330,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -397,6 +377,8 @@ def parse_args():
         ),
     )
     parser.add_argument("--use_ema", action="store_true", help="Whether to use EMA model.")
+    parser.add_argument("--ema_decay", type=float, default=0.99, help="EMA decay. Omit to keep the default for this trainer.")
+    parser.add_argument("--ema_start_step", type=int, default=0, help="Copy live weights for this many steps before averaging.")
     parser.add_argument(
         "--non_ema_revision",
         type=str,
@@ -420,20 +402,7 @@ def parse_args():
     parser.add_argument("--adam_weight_decay", type=float, default=1e-2, help="Weight decay to use.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
-    parser.add_argument("--push_to_hub", action="store_true", help="Whether or not to push the model to the Hub.")
     parser.add_argument("--hub_token", type=str, default=None, help="The token to use to push to the Model Hub.")
-    parser.add_argument(
-        "--prediction_type",
-        type=str,
-        default=None,
-        help="The prediction_type that shall be used for training. Choose between 'epsilon' or 'v_prediction' or leave `None`. If left to `None` the default prediction type of the scheduler: `noise_scheduler.config.prediciton_type` is chosen.",
-    )
-    parser.add_argument(
-        "--hub_model_id",
-        type=str,
-        default=None,
-        help="The name of the repository to keep in sync with the local `output_dir`.",
-    )
     parser.add_argument(
         "--logging_dir",
         type=str,
@@ -488,7 +457,6 @@ def parse_args():
             ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
         ),
     )
-    parser.add_argument("--noise_offset", type=float, default=0, help="The scale of noise offset.")
     parser.add_argument(
         "--validation_epochs",
         type=int,
@@ -501,6 +469,11 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=25, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=6.0, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
     parser.add_argument(
         "--tracker_project_name",
         type=str,
@@ -530,9 +503,6 @@ def parse_args():
         "--train_text_encoder",
         action="store_true",
         help="Whether to train the text encoder. If set, the text encoder should be float32 precision.",
-    )
-    parser.add_argument(
-        "--snr_loss", action="store_true", help="Whether or not to use snr_loss."
     )
     parser.add_argument(
         "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
@@ -706,6 +676,15 @@ def parse_args():
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if not 0 <= args.ema_decay < 1:
+        parser.error("--ema_decay must be in [0, 1).")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
+
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_sample_n_frames
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
@@ -742,6 +721,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -1010,6 +990,7 @@ def main():
         enable_bucket=args.enable_bucket, enable_inpaint=True if args.train_mode != "normal" else False,
         inpaint_image_start_only=True,
     )
+    limit_train_samples(train_dataset, args.max_train_samples)
     
     if args.enable_bucket:
         aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
@@ -1176,12 +1157,19 @@ def main():
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
 
+    lora_ema = None
+    if args.use_ema:
+        lora_ema = LORAFSDPEMA.from_model(
+            transformer3d if args.use_peft_lora else network, args.ema_decay, zero_stage=zero_stage,
+        )
     register_checkpoint_hooks(
         accelerator, args, sampler=batch_sampler.sampler, get_epoch=lambda: epoch,
         sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
-        is_lora=True,
+        is_lora=True, ema_model=lora_ema,
     )
     global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
+    if lora_ema is not None and lora_ema.reset_after_resume:
+        lora_ema.reinit_from(lora_ema.named_parameters)
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps),
@@ -1202,6 +1190,14 @@ def main():
     idx_sampling = DiscreteSampling(args.train_sampling_steps, uniform_sampling=args.uniform_sampling)
 
     epoch = first_epoch
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, text_encoder, text_encoder_2, tokenizer, tokenizer_2, transformer3d, network, args,
+                accelerator, weight_dtype, global_step,
+            )
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         batch_sampler.sampler.generator = torch.Generator().manual_seed(args.seed + epoch)
@@ -1543,6 +1539,8 @@ def main():
             # Checks if the accelerator has performed an optimization step behind the scenes
             if accelerator.sync_gradients:
                 progress_bar.update(1)
+                if lora_ema is not None and not accelerator.optimizer_step_was_skipped:
+                    update_ema(lora_ema, lora_ema.named_parameters, global_step, args.ema_start_step)
                 global_step += 1
                 accelerator.log({"train_loss": train_loss}, step=global_step)
                 train_loss = 0.0
@@ -1562,15 +1560,15 @@ def main():
                         with progress_bar.paused():
                             save_path = save_checkpoint(
                                 accelerator, args, global_step, weight_dtype=weight_dtype,
-                                lora_model=transformer3d if args.use_peft_lora else network,
+                                lora_model=transformer3d if args.use_peft_lora else network, lora_ema=lora_ema,
                             )
                             logger.info(f"Saved checkpoint to {save_path}")
                             gc.collect()
                             torch.cuda.empty_cache()
                             torch.cuda.ipc_collect()
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
-                    with progress_bar.paused():
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                    with progress_bar.paused(), ema_scope(lora_ema):
                         log_validation(
                             vae,
                             text_encoder,
@@ -1592,7 +1590,7 @@ def main():
                 break
 
         if args.validation_prompts is not None and epoch % args.validation_epochs == 0:
-            with progress_bar.paused():
+            with progress_bar.paused(), ema_scope(lora_ema):
                 log_validation(
                     vae,
                     text_encoder,
@@ -1620,7 +1618,7 @@ def main():
         torch.cuda.ipc_collect()
         save_path = save_checkpoint(
             accelerator, args, global_step, weight_dtype=weight_dtype,
-            lora_model=transformer3d if args.use_peft_lora else network,
+            lora_model=transformer3d if args.use_peft_lora else network, lora_ema=lora_ema,
         )
         logger.info(f"Saved checkpoint to {save_path}")
 

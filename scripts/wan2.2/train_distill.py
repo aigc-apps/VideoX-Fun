@@ -62,7 +62,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoDataset, ImageVideoSampler,
                              RandomSampler, TextDataset, crop_video_batch,
@@ -75,10 +76,14 @@ from videox_fun.models import (AutoencoderKLWan, AutoencoderKLWan3_8,
                                WanT5EncoderModel)
 from videox_fun.pipeline import (Wan2_2I2VPipeline, Wan2_2Pipeline,
                                  Wan2_2TI2VPipeline)
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (get_process_group_handlers, get_validation_scheduler,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng,
+                              add_training_precision_args,
+                              convert_flow_pred_to_x0, get_critic_prediction_and_target,
                               defer_checkpoint_cleanup, register_checkpoint_hooks,
                               resume_from_checkpoint, save_checkpoint,
-                              compute_dmd_loss, compute_flow_matching_loss, compute_mse_loss,
+                              compute_dmd_loss, compute_mse_loss,
                               DiscreteSampling, PauseAwareTqdm,
                               build_trainable_optimizer_groups,
                               calculate_dimensions,
@@ -130,6 +135,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
             scheduler = FlowMatchEulerDiscreteScheduler(
                 **filter_kwargs(FlowMatchEulerDiscreteScheduler, OmegaConf.to_container(config['scheduler_kwargs']))
             )
+            scheduler = get_validation_scheduler(scheduler, args.validation_flow_shift)
             if args.boundary_type == "full":
                 transformer3d_1 = accelerator.unwrap_model(transformer3d) if type(transformer3d).__name__ == 'DistributedDataParallel' else transformer3d
                 transformer3d_2 = None
@@ -195,14 +201,15 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
                     width, height = start_image.width, start_image.height
                     width, height = calculate_dimensions(args.image_sample_size * args.image_sample_size,  width / height)
 
-                    video_length = int((args.video_sample_n_frames - 1) // vae.config.temporal_compression_ratio * vae.config.temporal_compression_ratio) + 1 if args.video_sample_n_frames != 1 else 1
+                    temporal_ratio = vae.config.temporal_compression_ratio
+                    video_length = (args.validation_n_frames - 1) // temporal_ratio * temporal_ratio + 1
                     input_video, input_video_mask, _ = get_image_to_video_latent(args.validation_paths[i], None, video_length=video_length, sample_size=[height, width])
                     sampling_kwargs = {}
                     if args.train_mode == "ti2v":
                         sampling_kwargs = dict(
                             stochastic_sampling=True,
                             timesteps=args.denoising_step_indices_list,
-                            shift=scheduler.config.shift,
+                            shift=args.validation_flow_shift or scheduler.config.shift,
                         )
                     sample = pipeline(
                         args.validation_prompts[i],
@@ -214,9 +221,9 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
 
                         video        = input_video,
                         mask_video   = input_video_mask,
-                        num_inference_steps = len(args.denoising_step_indices_list) if sampling_kwargs else 4,
+                        num_inference_steps = args.validation_num_inference_steps or (len(args.denoising_step_indices_list) if sampling_kwargs else 4),
                         **sampling_kwargs,
-                        guidance_scale      = 1.0,
+                        guidance_scale      = args.validation_guidance_scale,
                         boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900)
                     ).videos
 
@@ -231,13 +238,13 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
                 else:
                     sample = pipeline(
                         args.validation_prompts[i],
-                        num_frames = args.video_sample_n_frames,
+                        num_frames = args.validation_n_frames,
                         negative_prompt = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
                         height      = args.video_sample_size,
                         width       = args.video_sample_size,
                         generator   = generator,
-                        num_inference_steps = 4,
-                        guidance_scale      = 1.0,
+                        num_inference_steps = args.validation_num_inference_steps or 4,
+                        guidance_scale      = args.validation_guidance_scale,
                         boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900)
                     ).videos
                     os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
@@ -271,9 +278,6 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
     parser.add_argument(
-        "--input_perturbation", type=float, default=0, help="The scale of input perturbation. Recommended 0.1."
-    )
-    parser.add_argument(
         "--pretrained_model_name_or_path",
         type=str,
         default=None,
@@ -286,12 +290,6 @@ def parse_args():
         default=None,
         required=False,
         help="Revision of pretrained model identifier from huggingface.co/models.",
-    )
-    parser.add_argument(
-        "--variant",
-        type=str,
-        default=None,
-        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
     )
     parser.add_argument(
         "--train_data_dir",
@@ -309,15 +307,7 @@ def parse_args():
             "A csv containing the training data. "
         ),
     )
-    parser.add_argument(
-        "--max_train_samples",
-        type=int,
-        default=None,
-        help=(
-            "For debugging purposes or quicker training, truncate the number of training examples to this "
-            "value if set."
-        ),
-    )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         "--validation_prompts",
         type=str,
@@ -344,18 +334,7 @@ def parse_args():
         default="sd-model-finetuned",
         help="The output directory where the model predictions and checkpoints will be written.",
     )
-    parser.add_argument(
-        "--cache_dir",
-        type=str,
-        default=None,
-        help="The directory where the downloaded models and datasets will be stored.",
-    )
     parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
-    parser.add_argument(
-        "--random_flip",
-        action="store_true",
-        help="whether to randomly flip images horizontally",
-    )
     parser.add_argument(
         "--use_came",
         action="store_true",
@@ -385,6 +364,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -406,6 +386,10 @@ def parse_args():
         type=float,
         default=None,
         help="Learning rate for selected modules (default: half each model learning rate).",
+    )
+    parser.add_argument(
+        "--critic_loss_type", type=str, default="flow", choices=["flow", "x0"],
+        help="Train the fake score with flow matching MSE (flow) or clean sample MSE (x0).",
     )
     parser.add_argument(
         "--learning_rate_critic",
@@ -471,20 +455,7 @@ def parse_args():
     parser.add_argument("--adam_weight_decay", type=float, default=1e-2, help="Weight decay to use.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
-    parser.add_argument("--push_to_hub", action="store_true", help="Whether or not to push the model to the Hub.")
     parser.add_argument("--hub_token", type=str, default=None, help="The token to use to push to the Model Hub.")
-    parser.add_argument(
-        "--prediction_type",
-        type=str,
-        default=None,
-        help="The prediction_type that shall be used for training. Choose between 'epsilon' or 'v_prediction' or leave `None`. If left to `None` the default prediction type of the scheduler: `noise_scheduler.config.prediciton_type` is chosen.",
-    )
-    parser.add_argument(
-        "--hub_model_id",
-        type=str,
-        default=None,
-        help="The name of the repository to keep in sync with the local `output_dir`.",
-    )
     parser.add_argument(
         "--logging_dir",
         type=str,
@@ -542,7 +513,6 @@ def parse_args():
             ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
         ),
     )
-    parser.add_argument("--noise_offset", type=float, default=0, help="The scale of noise offset.")
     parser.add_argument(
         "--validation_epochs",
         type=int,
@@ -555,6 +525,11 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=None, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=1.0, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
     parser.add_argument(
         "--tracker_project_name",
         type=str,
@@ -564,10 +539,7 @@ def parse_args():
             " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
         ),
     )
-    
-    parser.add_argument(
-        "--snr_loss", action="store_true", help="Whether or not to use snr_loss."
-    )
+
     parser.add_argument(
         "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
     )
@@ -591,12 +563,6 @@ def parse_args():
     )
     parser.add_argument(
         "--auto_tile_batch_size", action="store_true", help="Whether to auto tile batch size.",
-    )
-    parser.add_argument(
-        "--motion_sub_loss", action="store_true", help="Whether enable motion sub loss."
-    )
-    parser.add_argument(
-        "--motion_sub_loss_ratio", type=float, default=0.25, help="The ratio of motion sub loss."
     )
     parser.add_argument(
         "--train_sampling_steps",
@@ -665,6 +631,18 @@ def parse_args():
         help=("If you want to load the weight from other transformers, input its path."),
     )
     parser.add_argument(
+        "--generator_transformer_path",
+        type=str,
+        default=None,
+        help="Initialize the generator and fake score from a DMD checkpoint.",
+    )
+    parser.add_argument(
+        "--fake_score_transformer_path",
+        type=str,
+        default=None,
+        help="Override the initial fake score weights.",
+    )
+    parser.add_argument(
         "--vae_path",
         type=str,
         default=None,
@@ -717,18 +695,6 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        "--generator_transformer_path",
-        type=str,
-        default=None,
-        help="Initialize the generator and fake score from a DMD checkpoint.",
-    )
-    parser.add_argument(
-        "--fake_score_transformer_path",
-        type=str,
-        default=None,
-        help="Override the initial fake score weights.",
-    )
-    parser.add_argument(
         "--gen_update_interval",
         type=int,
         default=5,
@@ -778,6 +744,12 @@ def parse_args():
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_sample_n_frames
+    if (args.train_mode == "ti2v" and args.validation_num_inference_steps is not None
+            and args.validation_num_inference_steps != len(args.denoising_step_indices_list)):
+        parser.error("TI2V validation steps must match --denoising_step_indices_list.")
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     parse_trainable_module_learning_rates(args, parser, preserve_unspecified_modules=True)
@@ -832,6 +804,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -840,6 +813,7 @@ def main():
     accelerator.videox_checkpoint_all_ranks = True
     initialize_training_seed(args, accelerator)
     accelerator_fake_score_transformer3d = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -1137,10 +1111,12 @@ def main():
             enable_bucket=args.enable_bucket, enable_inpaint=True if args.train_mode != "normal" else False,
             inpaint_image_start_only=args.train_mode == "ti2v",
         )
+        limit_train_samples(train_dataset, args.max_train_samples)
     else:
         train_dataset = TextDataset(
             args.train_data_meta
         )
+        limit_train_samples(train_dataset, args.max_train_samples)
 
     if args.enable_bucket and need_real_video:
         aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
@@ -1394,6 +1370,14 @@ def main():
         dfd_student_timesteps = noise_scheduler.timesteps[args.train_sampling_steps - torch.tensor(args.denoising_step_indices_list)].to(accelerator.device) / 1000
 
     epoch = first_epoch
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, text_encoder, tokenizer, generator_transformer3d, args, config, accelerator,
+                weight_dtype, global_step,
+            )
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         train_dmd_loss = 0.0
         # Number of generator backward contributions since the last log flush; the
@@ -1563,11 +1547,13 @@ def main():
                         torch.cuda.empty_cache()
 
             generated_mask = None
+            condition_latents = None
             if args.train_mode == "ti2v":
                 random_state = rng if rng is not None else np.random
                 if random_state.choice([0, 1], p=[0.5, 0.5]):
                     # Zero marks an observed token, excluded from both training objectives.
                     generated_mask = mask.bool()
+                    condition_latents = inpaint_latents
 
             # Enter the generator's accumulation context only on batches that actually
             # backprop through the generator. Entering it on every batch would advance
@@ -1605,42 +1591,6 @@ def main():
                         dist.broadcast(indices, src=0)
                     return indices.tolist()
 
-                def convert_flow_pred_to_x0(
-                    scheduler,
-                    flow_pred: torch.Tensor,
-                    xt: torch.Tensor,
-                    timestep: torch.Tensor
-                ) -> torch.Tensor:
-                    """
-                    Convert flow matching's prediction to x0 prediction.
-                    Supports both 4D [B, C, H, W] and 5D [B, C, F, H, W] inputs.
-                    """
-                    original_dtype = flow_pred.dtype
-                    device = flow_pred.device
-
-                    flow_pred = flow_pred.double()
-                    xt = xt.double()
-                    timesteps = scheduler.timesteps.to(device).double()
-                    sigmas = scheduler.sigmas.to(device).double()
-                    timestep = timestep.to(device).double()
-
-                    timestep_id = torch.argmin((timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-                    sigma_t = sigmas[timestep_id]
-
-                    ndim = flow_pred.ndim
-                    if ndim == 4:
-                        sigma_t = sigma_t.view(-1, 1, 1, 1)
-                    elif ndim == 5:
-                        sigma_t = sigma_t.view(-1, 1, 1, 1, 1)
-                    else:
-                        raise ValueError(f"Expected 4D or 5D input, got {ndim}D tensor.")
-
-                    x0_pred = xt - sigma_t * flow_pred
-                    x0_pred = x0_pred.to(original_dtype)
-                    if generated_mask is not None:
-                        x0_pred = torch.where(generated_mask, x0_pred, inpaint_latents.to(x0_pred.dtype))
-                    return x0_pred
-
                 # --- Main Training Logic ---
                 bsz, channel, num_frames, height, width = target_shape
                 # Precompute seq_len once (same for all steps)
@@ -1672,6 +1622,8 @@ def main():
                             flow_pred=dfd_student_flow,
                             xt=student_input,
                             timestep=student_timestep,
+                            generated_mask=generated_mask,
+                            inpaint_latents=condition_latents,
                         )
                 else:
                     # Create discrete denoising steps (per-step, with optional randomization)
@@ -1733,7 +1685,9 @@ def main():
                                         scheduler=noise_scheduler,
                                         flow_pred=generator_pred,
                                         xt=_generator_noise,
-                                        timestep=timestep
+                                        timestep=timestep,
+                                        generated_mask=generated_mask,
+                                        inpaint_latents=condition_latents,
                                     )
 
                                 if is_final_step:
@@ -1795,6 +1749,8 @@ def main():
                             flow_pred=fake_score_main_cond,
                             xt=_generator_denoised_input,
                             timestep=generator_timestep,
+                            generated_mask=generated_mask,
+                            inpaint_latents=condition_latents,
                         )
 
                         if args.fake_guidance_scale != 0.0:
@@ -1810,6 +1766,8 @@ def main():
                                 flow_pred=fake_score_main_uncond,
                                 xt=_generator_denoised_input,
                                 timestep=generator_timestep,
+                                generated_mask=generated_mask,
+                                inpaint_latents=condition_latents,
                             )
                             fake_score_main = fake_score_main_uncond + (
                                 fake_score_main_cond - fake_score_main_uncond
@@ -1836,6 +1794,8 @@ def main():
                             flow_pred=real_score_main_cond,
                             xt=_real_score_input,
                             timestep=generator_timestep,
+                            generated_mask=generated_mask,
+                            inpaint_latents=condition_latents,
                         )
 
                         real_score_main_uncond = real_score_transformer3d(
@@ -1850,6 +1810,8 @@ def main():
                             flow_pred=real_score_main_uncond,
                             xt=_real_score_input,
                             timestep=generator_timestep,
+                            generated_mask=generated_mask,
+                            inpaint_latents=condition_latents,
                         )
 
                         real_score_main = real_score_main_uncond + (
@@ -1927,7 +1889,9 @@ def main():
                                     scheduler=noise_scheduler,
                                     flow_pred=fake_score_denoised_pred,
                                     xt=_fake_score_critic_noise,
-                                    timestep=timestep
+                                    timestep=timestep,
+                                    generated_mask=generated_mask,
+                                    inpaint_latents=condition_latents,
                                 )
 
                                 if is_final_step:
@@ -1975,20 +1939,12 @@ def main():
                         y=inpaint_latents if args.train_mode != "normal" and args.train_mode != "ti2v" else None,
                     )
 
-                if dfd_active:
-                    # DFD critic regresses the fake score's x0 prediction onto the student anchor prediction.
-                    fake_score_denoised_output_x0 = convert_flow_pred_to_x0(
-                        scheduler=noise_scheduler,
-                        flow_pred=fake_score_denoised_output,
-                        xt=fake_score_denoised_input,
-                        timestep=critic_timestep,
-                    )
-                    denoising_loss = compute_mse_loss(fake_score_denoised_output_x0, fake_score_denoised_pred.detach())
-                else:
-                    denoising_loss = compute_flow_matching_loss(
-                        fake_score_denoised_output, critic_noise - fake_score_denoised_pred,
-                        generated_mask=generated_mask,
-                    )
+                critic_pred, critic_target = get_critic_prediction_and_target(
+                    fake_score_denoised_output, fake_score_denoised_pred, critic_noise,
+                    loss_type=args.critic_loss_type, scheduler=noise_scheduler,
+                    noisy_latents=fake_score_denoised_input, timestep=critic_timestep,
+                )
+                denoising_loss = compute_mse_loss(critic_pred, critic_target, generated_mask=generated_mask)
                 avg_denoising_loss = accelerator.gather(denoising_loss.repeat(args.train_batch_size)).mean()
                 train_denoising_loss += avg_denoising_loss.item() / args.gradient_accumulation_steps
                 
@@ -2039,7 +1995,7 @@ def main():
                             torch.cuda.ipc_collect()
                         logger.info(f"Saved state to {save_path}")
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
                     with progress_bar.paused():
                         log_validation(
                             vae,

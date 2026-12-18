@@ -265,6 +265,7 @@ choices; they do not certify equivalence to the official training procedure.
 |------|------|------|
 | `--learning_rate` | `1e-5` | Generator LoRA learning rate. |
 | `--learning_rate_critic` | `2e-6` | Fake-score critic LoRA learning rate. |
+| `--critic_loss_type` | `flow` | Critic loss. Use `flow` for flow matching MSE or `x0` for clean sample MSE. |
 | `--rank` / `--network_alpha` | `128` / `128` | LoRA rank / alpha for both adapters; the official adapter ships 128 / 128 (scale 1.0). |
 | `--target_name` | `attn.to_q,attn.to_k,attn.to_v,attn.to_out.0,ff.net.0.proj,ff.net.2` | Module substrings the LoRA attaches to (the official adapter's inventory). |
 | `--use_ema` / `--ema_decay` | off / `0.99` | Keep a generator LoRA EMA; the launcher enables it. The official release is the step-3000 EMA adapter. |

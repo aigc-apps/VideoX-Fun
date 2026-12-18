@@ -31,8 +31,7 @@
 #   * the rolled-out `x0` is re-noised to a sigma drawn from the 50-state grid and scored by the
 #     critic and the real score, whose outputs convert back to x0 with H3's data-ward velocity
 #     (`x0 = x_t + sigma * v`, note the `+` — the opposite of Wan's convention);
-#   * the critic is trained on the same detached rollout with a masked denoising MSE, target
-#     `x0 - noise` (the data-ward velocity);
+#   * the critic fits the data-ward velocity (x0 - noise) or the clean sample on the detached rollout;
 #   * an optional PCM-style consistency term (`--pcm_loss_weight`, from step `--pcm_start_step`) pulls
 #     the exit step's x0 estimate onto the previous step's detached estimate.
 #
@@ -51,8 +50,8 @@ import inspect
 import json
 import logging
 import math
+import copy
 import os
-import re
 import sys
 import warnings
 from pathlib import Path
@@ -101,20 +100,22 @@ from videox_fun.pipeline.pipeline_taomate_h3 import (
     TAOMATE_H3_SUPPORTED_SHORT_EDGES, taomate_h3_direct_5s_plan,
     taomate_h3_phase_initial_rows, taomate_h3_phase_layout,
     taomate_h3_streaming_sigma_schedules, taomate_h3_time_shift_sigmas)
-from videox_fun.utils import (MiniMaxH3Scheduler,
-                              compute_dmd_loss, compute_flow_matching_loss,
-                              clip_gradients,
+from videox_fun.utils import (get_process_group_handlers,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng, update_ema,
+                              LORAFSDPEMA, MiniMaxH3Scheduler, PauseAwareTqdm,
+                              clip_gradients, compute_dmd_loss,
+                              compute_flow_matching_loss,
+    compute_mse_loss,
                               configure_gradient_checkpointing_save_on_cpu,
-                              register_checkpoint_hooks, register_ema_hooks, save_checkpoint,
-                              save_lora_weights,
-                              save_sanity_check)
-from videox_fun.utils.fsdp_ema import LORAFSDPEMA
-from videox_fun.utils.lora_utils import (create_network,
-                                         load_taomate_h3_adapter,
-                                         official_to_kohya_lora_state_dict)
-from videox_fun.utils.tqdm_bar import PauseAwareTqdm
-from videox_fun.utils.training_utils import configure_training_precision
-from videox_fun.utils.utils import save_videos_grid
+                              configure_training_precision, create_network,
+    create_optimizer, defer_checkpoint_cleanup, initialize_training_seed,
+                              load_taomate_h3_adapter,
+                              official_to_kohya_lora_state_dict,
+                              register_checkpoint_hooks, register_ema_hooks,
+                              resolve_resume_checkpoint, save_checkpoint,
+                              save_lora_weights, save_sanity_check,
+                              save_videos_grid)
 
 # Silences diffusers' `randn_tensor` notice about CPU generators producing CUDA tensors (the tensor is created
 # on CPU and moved to GPU; harmless, only a marginal speed note).
@@ -402,52 +403,6 @@ logger = get_logger(__name__, log_level="INFO")
 
 
 
-def _checkpoint_step(path):
-    """Return the step encoded in a checkpoint directory name, or None."""
-    match = re.fullmatch(r"checkpoint-([0-9]+)", Path(path).name)
-    return int(match.group(1)) if match else None
-
-
-def resolve_resume_checkpoint(requested, output_dir):
-    """Resolve an explicit checkpoint or the numerically latest checkpoint."""
-    if requested == "latest":
-        root = Path(output_dir).expanduser()
-        checkpoints = [
-            path for path in root.iterdir()
-            if path.is_dir() and _checkpoint_step(path) is not None
-        ] if root.is_dir() else []
-        if not checkpoints:
-            raise FileNotFoundError(f"No checkpoint-N directory exists in {root}.")
-        path = max(checkpoints, key=_checkpoint_step)
-    else:
-        path = Path(requested).expanduser()
-        if not path.is_absolute() and path.parent == Path("."):
-            path = Path(output_dir).expanduser() / path
-    step = _checkpoint_step(path)
-    if step is None or not path.is_dir():
-        raise FileNotFoundError(f"Checkpoint must be an existing checkpoint-N directory: {path}")
-    if not (path / "fake_score").is_dir():
-        raise FileNotFoundError(
-            f"Checkpoint {path} has no fake_score training state; choose a complete checkpoint "
-            "or use --generator_lora_path to warm-start a new run."
-        )
-    return str(path), step
-
-
-def defer_training_cleanup(accelerator, checkpoint_dir, *, total_limit=None):
-    """Only consider completed generator/critic pairs for deferred removal."""
-    destination = Path(checkpoint_dir)
-    if total_limit is not None and accelerator.is_main_process:
-        others = sorted(
-            (path for path in destination.parent.iterdir()
-             if path != destination and _checkpoint_step(path) is not None
-             and path.is_dir() and not path.is_symlink() and (path / "fake_score").is_dir()),
-            key=_checkpoint_step,
-        )
-        for path in others[:max(0, len(others) + 1 - total_limit)]:
-            accelerator.defer_checkpoint_removal(path)
-
-
 def resume_data_position(checkpoint_dir, global_step, batches_per_epoch, accumulation_steps):
     """Restore the consumed batch count. Older checkpoints only have a prefetched cursor."""
     path = Path(checkpoint_dir) / "training_progress.json"
@@ -541,6 +496,8 @@ def log_validation(
         # FSDP's CPU offload owns the sharded conditioner's parameter transfers.
         for model in parked_models:
             model.to(device)
+        if args.validation_flow_shift is not None:
+            scheduler = copy.deepcopy(scheduler)
         pipeline = MiniMaxH3Pipeline(
             vae=vae,
             audio_vae=audio_vae,
@@ -566,7 +523,9 @@ def log_validation(
             for index, prompt in enumerate(args.validation_prompts):
                 output = pipeline(
                     prompt, height=height, width=width, num_frames=TAOMATE_H3_REQUEST_FRAMES,
-                    num_inference_steps=50, generator=generator,
+                    guidance_scale=args.validation_guidance_scale,
+                    flow_shift=args.validation_flow_shift,
+                    num_inference_steps=args.validation_num_inference_steps, generator=generator,
                 )
                 sample = output.videos.permute(0, 2, 1, 3, 4)  # B,T,C,H,W -> B,C,T,H,W
                 path = sample_dir / f"sample-{global_step}-rank{accelerator.process_index}-image-{index}.mp4"
@@ -627,7 +586,7 @@ def parse_args():
     )
     parser.add_argument(
         "--max_train_samples",
-        type=int,
+        type=positive_int,
         default=None,
         help=(
             "For debugging purposes or quicker training, truncate the number of training examples to this "
@@ -635,19 +594,11 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        "--enable_bucket", action="store_true", help="Whether enable bucket sample in datasets."
-    )
-    parser.add_argument(
-        "--random_hw_adapt", action="store_true", help="Whether enable random adapt height and width in datasets."
-    )
-    parser.add_argument(
-        "--training_with_video_token_length", action="store_true", help="The training stage of the model in training.",
-    )
-    parser.add_argument(
-        "--token_sample_size",
-        type=int,
-        default=512,
-        help="Sample size of the token.",
+        "--validation_prompts",
+        type=str,
+        default=None,
+        nargs="+",
+        help=("Prompts evaluated every `--validation_steps` / `--validation_epochs`; samples are written to output_dir/sample."),
     )
     parser.add_argument(
         "--output_dir",
@@ -681,6 +632,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -696,6 +648,14 @@ def parse_args():
         type=float,
         default=1e-5,
         help="Initial learning rate (after the potential warmup period) of the generator's LoRA.",
+    )
+    parser.add_argument(
+        "--critic_loss_type", type=str, default="flow", choices=["flow", "x0"],
+        help="Train the fake score with flow matching MSE (flow) or clean sample MSE (x0).",
+    )
+    parser.add_argument(
+        "--learning_rate_critic", type=float, default=2e-6,
+        help="Learning rate of the fake-score critic's LoRA (the generator uses --learning_rate).",
     )
     parser.add_argument(
         "--scale_lr",
@@ -727,6 +687,11 @@ def parse_args():
     )
     parser.add_argument("--use_ema", action="store_true", help="Whether to keep a LoRA EMA of the generator.")
     parser.add_argument(
+        "--ema_decay", type=float, default=0.99,
+        help="Decay of the generator's LoRA EMA (the official release is the step-3000 EMA adapter).",
+    )
+    parser.add_argument("--ema_start_step", type=int, default=0, help="Copy live weights for this many steps before averaging.")
+    parser.add_argument(
         "--dataloader_num_workers",
         type=int,
         default=4,
@@ -740,90 +705,13 @@ def parse_args():
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
     parser.add_argument(
-        "--rank", type=int, default=128,
-        help="LoRA rank; the official TaoMate-H3 adapter ships rank 128.",
-    )
-    parser.add_argument(
-        "--network_alpha", type=float, default=128,
-        help="LoRA alpha; the official 128 keeps the update scale (`alpha / rank`) at 1.0.",
-    )
-    parser.add_argument(
-        "--target_name",
+        "--logging_dir",
         type=str,
-        default="attn.to_q,attn.to_k,attn.to_v,attn.to_out.0,ff.net.0.proj,ff.net.2",
+        default="logs",
         help=(
-            "Comma-separated substrings matched against module names (`train_lora.py` convention). The default is "
-            "exactly the official adapter's inventory: the four projections of the 52 blocks (50 main + 2 refiner)."
+            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
+            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
         ),
-    )
-    parser.add_argument(
-        "--lora_skip_name", type=str, default=None,
-        help="Comma-separated substrings whose matches are skipped when creating the LoRA.",
-    )
-    parser.add_argument(
-        "--generator_lora_path", type=str, default=None,
-        help=(
-            "Warm start for the generator's LoRA: a kohya safetensors file, or an official TaoMate-H3 adapter "
-            "directory (`adapter_model.safetensors` + `config.json`), e.g. the released step-3000 EMA adapter."
-        ),
-    )
-    parser.add_argument(
-        "--fake_score_lora_path", type=str, default=None,
-        help="Optional warm start for the critic's LoRA, in the same formats as `--generator_lora_path`.",
-    )
-    parser.add_argument(
-        "--abnormal_norm_clip_start",
-        type=int,
-        default=1000,
-        help=(
-            'When do we start doing additional processing on abnormal gradients. '
-        ),
-    )
-    parser.add_argument(
-        "--initial_grad_norm_ratio",
-        type=int,
-        default=5,
-        help=(
-            'The initial gradient is relative to the multiple of the max_grad_norm. '
-        ),
-    )
-    parser.add_argument(
-        "--learning_rate_critic", type=float, default=2e-6,
-        help="Learning rate of the fake-score critic's LoRA (the generator uses --learning_rate).",
-    )
-    parser.add_argument(
-        "--real_score_pretrained_model_name_or_path", type=str, default=None,
-        help="Teacher checkpoint for the real score; defaults to --pretrained_model_name_or_path.",
-    )
-    parser.add_argument(
-        "--prefix_student_prob", type=float, default=0.1,
-        help=(
-            "Probability that a pre-training chunk of the history is committed from the student's own rollout "
-            "instead of the ground truth, while keeping the anchor unmodified."
-        ),
-    )
-    parser.add_argument(
-        "--history_renoise_max_sigma", type=float, default=0.15,
-        help=(
-            "Upper bound of the uniform re-noise level applied to the non-anchor history rows the student "
-            "committed; the anchor chunk (chunk 0) is never perturbed."
-        ),
-    )
-    parser.add_argument(
-        "--pcm_loss_weight", type=float, default=0.03,
-        help="Weight of the video PCM regularizer (`0` turns it off).",
-    )
-    parser.add_argument(
-        "--pcm_start_step", type=int, default=400,
-        help="First optimizer step at which the PCM regularizer turns on.",
-    )
-    parser.add_argument(
-        "--pcm_every_n_steps", type=int, default=2,
-        help="Apply the PCM regularizer every N optimizer steps.",
-    )
-    parser.add_argument(
-        "--ema_decay", type=float, default=0.99,
-        help="Decay of the generator's LoRA EMA (the official release is the step-3000 EMA adapter).",
     )
     parser.add_argument(
         "--mixed_precision",
@@ -845,15 +733,7 @@ def parse_args():
             ' (default), `"wandb"` and `"comet_ml"`. Use `"all"` to report to all integrations.'
         ),
     )
-    parser.add_argument(
-        "--logging_dir",
-        type=str,
-        default="logs",
-        help=(
-            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
-            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
-        ),
-    )
+    parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
     parser.add_argument(
         "--checkpointing_steps",
         type=int,
@@ -879,36 +759,52 @@ def parse_args():
         ),
     )
     parser.add_argument(
-        "--transformer_path",
+        "--validation_epochs",
+        type=int,
+        default=5,
+        help="Run validation every X epochs.",
+    )
+    parser.add_argument(
+        "--validation_steps",
+        type=int,
+        default=2000,
+        help="Run validation every X steps.",
+    )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=50, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=1.0, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
+    parser.add_argument(
+        "--tracker_project_name",
         type=str,
-        default=None,
-        help=("If you want to load the weight from other transformers, input its path."),
+        default="taomate_h3_streaming",
+        help=(
+            "The `project_name` argument passed to Accelerator.init_trackers for"
+            " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
+        ),
     )
     parser.add_argument(
-        "--vae_path",
-        type=str,
-        default=None,
-        help=("If you want to load the weight from other vaes, input its path."),
+        "--rank", type=int, default=128,
+        help="LoRA rank; the official TaoMate-H3 adapter ships rank 128.",
     )
     parser.add_argument(
-        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
+        "--network_alpha", type=float, default=128,
+        help="LoRA alpha; the official 128 keeps the update scale (`alpha / rank`) at 1.0.",
     )
     parser.add_argument(
-        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
-    )
-    parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
-    # TaoMate-H3 streaming + DMD specific
-    parser.add_argument(
-        "--video_loss_weight",
-        type=float,
-        default=0.5,
-        help="Weight of the video term in the joint video + audio DMD / PCM loss.",
+        "--enable_bucket", action="store_true", help="Whether enable bucket sample in datasets."
     )
     parser.add_argument(
-        "--audio_loss_weight",
-        type=float,
-        default=0.5,
-        help="Weight of the audio term in the joint video + audio DMD loss.",
+        "--random_hw_adapt", action="store_true", help="Whether enable random adapt height and width in datasets."
+    )
+    parser.add_argument(
+        "--training_with_video_token_length", action="store_true", help="The training stage of the model in training.",
+    )
+    parser.add_argument(
+        "--token_sample_size",
+        type=int,
+        default=512,
+        help="Sample size of the token.",
     )
     parser.add_argument(
         "--video_sample_size",
@@ -940,37 +836,110 @@ def parse_args():
         help="Repeat video entries to balance ratio.",
     )
     parser.add_argument(
+        "--transformer_path",
+        type=str,
+        default=None,
+        help=("If you want to load the weight from other transformers, input its path."),
+    )
+    parser.add_argument(
+        "--generator_lora_path", type=str, default=None,
+        help=(
+            "Warm start for the generator's LoRA: a kohya safetensors file, or an official TaoMate-H3 adapter "
+            "directory (`adapter_model.safetensors` + `config.json`), e.g. the released step-3000 EMA adapter."
+        ),
+    )
+    parser.add_argument(
+        "--fake_score_lora_path", type=str, default=None,
+        help="Optional warm start for the critic's LoRA, in the same formats as `--generator_lora_path`.",
+    )
+    parser.add_argument(
+        "--real_score_pretrained_model_name_or_path", type=str, default=None,
+        help="Teacher checkpoint for the real score; defaults to --pretrained_model_name_or_path.",
+    )
+    parser.add_argument(
+        "--vae_path",
+        type=str,
+        default=None,
+        help=("If you want to load the weight from other vaes, input its path."),
+    )
+    parser.add_argument(
+        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
+    )
+    parser.add_argument(
+        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
+    )
+    parser.add_argument(
         "--low_vram",
         action="store_true",
         help="Keep VAE and conditioner on CPU, move to GPU only while encoding.",
     )
     parser.add_argument(
-        "--tracker_project_name",
-        type=str,
-        default="taomate_h3_streaming",
+        "--abnormal_norm_clip_start",
+        type=int,
+        default=1000,
         help=(
-            "The `project_name` argument passed to Accelerator.init_trackers for"
-            " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
+            'When do we start doing additional processing on abnormal gradients. '
         ),
     )
     parser.add_argument(
-        "--validation_prompts",
-        type=str,
-        default=None,
-        nargs="+",
-        help=("Prompts evaluated every `--validation_steps` / `--validation_epochs`; samples are written to output_dir/sample."),
-    )
-    parser.add_argument(
-        "--validation_steps",
-        type=int,
-        default=2000,
-        help="Run validation every X steps.",
-    )
-    parser.add_argument(
-        "--validation_epochs",
+        "--initial_grad_norm_ratio",
         type=int,
         default=5,
-        help="Run validation every X epochs.",
+        help=(
+            'The initial gradient is relative to the multiple of the max_grad_norm. '
+        ),
+    )
+    parser.add_argument(
+        "--prefix_student_prob", type=float, default=0.1,
+        help=(
+            "Probability that a pre-training chunk of the history is committed from the student's own rollout "
+            "instead of the ground truth, while keeping the anchor unmodified."
+        ),
+    )
+    parser.add_argument(
+        "--history_renoise_max_sigma", type=float, default=0.15,
+        help=(
+            "Upper bound of the uniform re-noise level applied to the non-anchor history rows the student "
+            "committed; the anchor chunk (chunk 0) is never perturbed."
+        ),
+    )
+    parser.add_argument(
+        "--pcm_loss_weight", type=float, default=0.03,
+        help="Weight of the video PCM regularizer (`0` turns it off).",
+    )
+    parser.add_argument(
+        "--pcm_start_step", type=int, default=400,
+        help="First optimizer step at which the PCM regularizer turns on.",
+    )
+    parser.add_argument(
+        "--pcm_every_n_steps", type=int, default=2,
+        help="Apply the PCM regularizer every N optimizer steps.",
+    )
+    # TaoMate-H3 streaming + DMD specific
+    parser.add_argument(
+        "--video_loss_weight",
+        type=float,
+        default=0.5,
+        help="Weight of the video term in the joint video + audio DMD / PCM loss.",
+    )
+    parser.add_argument(
+        "--audio_loss_weight",
+        type=float,
+        default=0.5,
+        help="Weight of the audio term in the joint video + audio DMD loss.",
+    )
+    parser.add_argument(
+        "--lora_skip_name", type=str, default=None,
+        help="Comma-separated substrings whose matches are skipped when creating the LoRA.",
+    )
+    parser.add_argument(
+        "--target_name",
+        type=str,
+        default="attn.to_q,attn.to_k,attn.to_v,attn.to_out.0,ff.net.0.proj,ff.net.2",
+        help=(
+            "Comma-separated substrings matched against module names (`train_lora.py` convention). The default is "
+            "exactly the official adapter's inventory: the four projections of the 52 blocks (50 main + 2 refiner)."
+        ),
     )
 
     parser.add_argument(
@@ -978,6 +947,12 @@ def parse_args():
         help="Gradient communication dtype (default: fp32). Use auto for the backend default.",
     )
     args = parser.parse_args()
+
+    if not 0 <= args.ema_decay < 1:
+        parser.error("--ema_decay must be in [0, 1).")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
+
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
     if env_local_rank != -1 and env_local_rank != args.local_rank:
@@ -996,8 +971,6 @@ def main():
         )
     if not os.path.isfile(args.train_data_meta):
         raise FileNotFoundError(f"Training metadata JSON does not exist: {args.train_data_meta}")
-    if args.max_train_samples is not None and args.max_train_samples < 1:
-        raise ValueError("--max_train_samples must be positive.")
     if args.video_repeat < 1 or args.num_train_epochs < 1:
         raise ValueError("--video_repeat and --num_train_epochs must be positive.")
     if args.max_train_steps is not None and args.max_train_steps < 1:
@@ -1050,6 +1023,7 @@ def main():
     logging_dir = os.path.join(args.output_dir, args.logging_dir)
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -1057,17 +1031,20 @@ def main():
     )
     resolved_resume = None
     if args.resume_from_checkpoint:
-        requested = args.resume_from_checkpoint
-        requested_path = Path(requested).expanduser()
-        resume_root = (
-            Path(args.output_dir) if requested == "latest" or requested_path.parent == Path(".")
-            else requested_path.parent
+        requested = os.path.expanduser(args.resume_from_checkpoint)
+        output_dir = Path(args.output_dir).expanduser()
+        # A bare checkpoint name is relative to output_dir. Keep explicit ./ paths relative to the caller.
+        parent = os.path.dirname(requested.rstrip(os.sep))
+        accelerator.recover_checkpoint_directories(Path(parent) if parent else output_dir)
+        step, checkpoint_dir = resolve_resume_checkpoint(
+            requested, output_dir, save_state=True, require_fake_score=True,
         )
-        accelerator.recover_checkpoint_directories(resume_root)
-        resolved_resume = resolve_resume_checkpoint(requested, args.output_dir)
-        if args.max_train_steps is not None and resolved_resume[1] >= args.max_train_steps:
+        if checkpoint_dir is None:
+            raise FileNotFoundError(f"No checkpoint-N directory exists in {output_dir}.")
+        resolved_resume = step, checkpoint_dir
+        if args.max_train_steps is not None and step >= args.max_train_steps:
             accelerator.print(
-                f"{resolved_resume[0]} is at step {resolved_resume[1]}, "
+                f"{checkpoint_dir} is at step {step}, "
                 f"which has reached --max_train_steps={args.max_train_steps}."
             )
             accelerator.end_training()
@@ -1077,6 +1054,7 @@ def main():
     # take independent optimizer steps with independent gradient clipping, and one accelerator cannot prepare
     # two models that must not share an optimizer.
     accelerator_critic = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -1119,17 +1097,10 @@ def main():
         transformers.utils.logging.set_verbosity_error()
         diffusers.utils.logging.set_verbosity_error()
 
-    # If passed along, set the training seed now.
-    if args.seed is not None:
-        set_seed(args.seed)
-        rng = np.random.default_rng(np.random.PCG64(args.seed + accelerator.process_index))
-    else:
-        rng = None
+    initialize_training_seed(args, accelerator)
+    set_seed(args.seed)
+    rng = np.random.default_rng(np.random.PCG64(args.seed + accelerator.process_index))
     index_rng = np.random.default_rng(np.random.PCG64(43))
-    if args.seed is not None:
-        print(f"Init rng with seed {args.seed + accelerator.process_index}. Process_index is {accelerator.process_index}")
-    else:
-        print(f"Init rng without fixed seed. Process_index is {accelerator.process_index}")
 
     # Handle the repository creation
     if accelerator.is_main_process:
@@ -1338,20 +1309,8 @@ def main():
     trainable_params = [p for lora in network.unet_loras for p in lora.parameters() if p.requires_grad]
 
     # ------------------------------------------------------------------ optimizer
-    if args.use_8bit_adam:
-        try:
-            import bitsandbytes as bnb
-        except ImportError:
-            raise ImportError("Please install bitsandbytes to use 8-bit Adam.")
-        optimizer_cls = bnb.optim.AdamW8bit
-    else:
-        optimizer_cls = torch.optim.AdamW
-    generator_optimizer = optimizer_cls(
-        network.prepare_optimizer_params(None, args.learning_rate, None),
-        lr=args.learning_rate,
-        betas=(args.adam_beta1, args.adam_beta2),
-        weight_decay=args.adam_weight_decay,
-        eps=args.adam_epsilon,
+    generator_optimizer = create_optimizer(
+        network.prepare_optimizer_params(None, args.learning_rate, None), args,
     )
 
     # ------------------------------------------------------------------ data
@@ -1544,12 +1503,9 @@ def main():
     critic_trainable_params = [p for lora in critic_network.unet_loras for p in lora.parameters() if p.requires_grad]
     if args.gradient_checkpointing:
         fake_score_transformer.enable_gradient_checkpointing()
-    critic_optimizer = optimizer_cls(
+    critic_optimizer = create_optimizer(
         critic_network.prepare_optimizer_params(None, args.learning_rate_critic, None),
-        lr=args.learning_rate_critic,
-        betas=(args.adam_beta1, args.adam_beta2),
-        weight_decay=args.adam_weight_decay,
-        eps=args.adam_epsilon,
+        args, learning_rate=args.learning_rate_critic,
     )
     critic_lr_scheduler = get_scheduler(
         args.lr_scheduler,
@@ -1640,9 +1596,7 @@ def main():
     audio_shift = float(audio_scheduler.shift)
     audio_latents_mean = torch.tensor(audio_vae.config.latents_mean, device=device).view(1, -1, 1)
     audio_latents_std = torch.tensor(audio_vae.config.latents_std, device=device).view(1, -1, 1)
-    train_generator = torch.Generator(device="cpu")
-    if args.seed is not None:
-        train_generator.manual_seed(args.seed)
+    train_generator = torch.Generator(device="cpu").manual_seed(args.seed)
 
     # The streaming schedules: the three-step `(video, audio)` sigma grids of the distilled Stage3 contract.
     # Under `distilled` sampling the training chunk's noise level is one of exactly these states; under
@@ -1698,7 +1652,7 @@ def main():
 
     # Resume both generator and critic (including their optimizers and schedulers).
     if resolved_resume is not None:
-        checkpoint_folder_path, global_step = resolved_resume
+        global_step, checkpoint_folder_path = resolved_resume
         if global_step >= args.max_train_steps:
             accelerator.print(f"{checkpoint_folder_path} has already reached the training step budget.")
             accelerator.end_training()
@@ -1731,7 +1685,8 @@ def main():
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
         save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
-        defer_training_cleanup(accelerator, save_path, total_limit=args.checkpoints_total_limit)
+        if accelerator.is_main_process:
+            defer_checkpoint_cleanup(accelerator, args, exclude=save_path, require_fake_score=True)
         save_checkpoint(accelerator, args, global_step, fake_score=accelerator_critic)
         logger.info(f"Saved generator and critic state to {save_path}")
 
@@ -1752,6 +1707,11 @@ def main():
             finally:
                 if args.use_ema:
                     lora_ema.restore(lora_params)
+
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with preserve_validation_rng(accelerator.device):
+            run_validation()
+        accelerator.wait_for_everyone()
 
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
@@ -2196,9 +2156,7 @@ def main():
                 lr_scheduler.step()
                 generator_optimizer.zero_grad(set_to_none=True)
 
-            # 7. The critic regresses on the exit state's x0 (detached) at a state drawn from the same score
-            # grid the DMD evaluation reads: fresh noise, re-noise the sample at that state and fit the
-            # flow-matching target with separate gradient accumulation for the critic.
+            # 7. Re-noise the detached exit sample on the score grid and train the critic separately.
             with accelerator_critic.accumulate(fake_score_transformer):
                 critic_video_index = _sync_int(
                     torch.randint(0, len(score_sigmas_video) - 1, (), generator=train_generator).item(), device
@@ -2227,10 +2185,15 @@ def main():
                     fake_score_transformer, critic_video_input, critic_audio_input,
                     unique_timesteps, timestep_indices,
                 )
-                # H3's velocity target is `x0 - noise` (the data-ward direction) — the sign flip of the
-                # `noise - x0` target the Wan-family scripts use.
-                critic_video_loss = compute_flow_matching_loss(critic_video_output[0], critic_video_target - critic_video_noise)
-                critic_audio_loss = compute_flow_matching_loss(critic_audio_output[0], critic_audio_target - critic_audio_noise)
+                if args.critic_loss_type == "flow":
+                    # H3 predicts velocity towards clean data, the opposite sign to Wan.
+                    critic_video_loss = compute_flow_matching_loss(critic_video_output[0], critic_video_target - critic_video_noise)
+                    critic_audio_loss = compute_flow_matching_loss(critic_audio_output[0], critic_audio_target - critic_audio_noise)
+                else:
+                    video_x0 = h3_x0_from_velocity(critic_video_input, critic_video_output[0], critic_sigma_video)
+                    audio_x0 = h3_x0_from_velocity(critic_audio_input, critic_audio_output[0], critic_sigma_audio)
+                    critic_video_loss = compute_mse_loss(video_x0, critic_video_target)
+                    critic_audio_loss = compute_mse_loss(audio_x0, critic_audio_target)
                 critic_loss = (
                     args.video_loss_weight * critic_video_loss + args.audio_loss_weight * critic_audio_loss
                 )
@@ -2257,7 +2220,7 @@ def main():
             # Checks if the accelerator has performed an optimization step behind the scenes
             if accelerator.sync_gradients:
                 if args.use_ema:
-                    lora_ema.step(lora_params)
+                    update_ema(lora_ema, lora_params, global_step, args.ema_start_step, args.ema_decay)
                 progress_bar.update(1)
                 global_step += 1
                 data_progress.update(epoch=epoch, batches=step + 1)
@@ -2287,7 +2250,7 @@ def main():
                             save_training_state()
                         last_saved_step = global_step
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
                     run_validation()
 
             logs = {"step_loss": generator_loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}

@@ -240,6 +240,7 @@ Output: `output_dir_wan2.1_flex_forcing_distill/`.
 | `--checkpointing_steps` | Save checkpoint every N steps | 200 |
 | `--learning_rate` | Generator learning rate | `2.0e-06` |
 | `--learning_rate_critic` | Critic learning rate | `4.0e-07` |
+| `--critic_loss_type` | Critic loss. Use `flow` for flow matching MSE or `x0` for clean sample MSE. | `flow` |
 | `--lr_scheduler` | LR scheduler type | `constant_with_warmup` |
 | `--lr_warmup_steps` | LR warmup steps | 100 |
 | `--real_guidance_scale` | CFG scale for the real-score (14B teacher) | 4.5 |

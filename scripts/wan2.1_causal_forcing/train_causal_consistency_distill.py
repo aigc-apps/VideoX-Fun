@@ -54,7 +54,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoDataset, RandomSampler,
                              get_sample_transform, get_video_sample_length,
@@ -63,7 +64,10 @@ from videox_fun.models import (AutoencoderKLWan, WanT5EncoderModel,
                                WanTransformer3DModel,
                                WanTransformer3DModel_SelfForcing)
 from videox_fun.pipeline import WanSelfForcingPipeline
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (get_process_group_handlers, get_validation_scheduler,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng,
+                              add_training_precision_args,
                               defer_checkpoint_cleanup, resume_from_checkpoint, save_checkpoint,
                               compute_mse_loss,
                               PauseAwareTqdm, build_trainable_optimizer_groups,
@@ -113,6 +117,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
             scheduler = FlowMatchEulerDiscreteScheduler(
                 **filter_kwargs(FlowMatchEulerDiscreteScheduler, scheduler_kwargs)
             )
+            scheduler = get_validation_scheduler(scheduler, args.validation_flow_shift)
             pipeline = WanSelfForcingPipeline(
                 vae=vae,
                 text_encoder=text_encoder,
@@ -136,14 +141,14 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
                     height, width = args.video_sample_size, args.video_sample_size
                 sample = pipeline(
                     args.validation_prompts[i],
-                    num_frames = args.video_sample_n_frames,
+                    num_frames = args.validation_n_frames,
                     negative_prompt = args.negative_prompt,
                     height      = height,
                     width       = width,
                     generator   = generator,
                     guidance_scale = args.validation_guidance_scale,
                     num_inference_steps = args.validation_num_inference_steps,
-                    shift       = args.shift,
+                    shift       = args.validation_flow_shift or args.shift,
                     num_frame_per_block = args.num_frame_per_block,
                     independent_first_frame = args.independent_first_frame,
                     context_noise = 0,
@@ -201,6 +206,7 @@ def parse_args():
             "A csv containing the training data. "
         ),
     )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         "--validation_prompts",
         type=str,
@@ -245,6 +251,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -375,15 +382,18 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
     parser.add_argument(
         "--validation_guidance_scale",
-        type=float,
+        type=finite_float,
         default=1,
         help="CFG scale used when sampling validation videos.",
     )
     parser.add_argument(
         "--validation_num_inference_steps",
-        type=int,
+        type=positive_int,
         default=4,
         help=(
             "Number of denoising steps used for validation. AR diffusion validation runs a"
@@ -539,7 +549,7 @@ def parse_args():
         help="Classifier-free guidance scale applied to the frozen teacher when generating the one-step ODE target. Default: 3.0."
     )
     parser.add_argument(
-        "--ema_weight",
+        "--ema_decay", "--ema_weight",
         type=float,
         default=0.99,
         help="EMA decay for the consistency-target generator copy. Set <=0 to disable EMA and use the live generator as the target."
@@ -558,6 +568,16 @@ def parse_args():
     )
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    # Non-positive decay disables the consistency teacher.
+    if not math.isfinite(args.ema_decay) or args.ema_decay >= 1:
+        parser.error("--ema_decay must be finite and less than 1.")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
+
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_sample_n_frames
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     parse_trainable_module_learning_rates(args, parser)
@@ -577,6 +597,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -757,7 +778,7 @@ def main():
     # (instead of diffusers' EMAModel) so the CCD forward can call it directly,
     # which keeps the implementation parallel to Causal-Forcing's
     # `model/naive_consistency.py::NaiveConsistency`.
-    use_ema = args.ema_weight is not None and args.ema_weight > 0
+    use_ema = args.ema_decay is not None and args.ema_decay > 0
     if use_ema:
         # EMA must shadow the fp32 generator: the polyak update
         # `ema = decay*ema + (1-decay)*gen` mixes two values one mantissa apart,
@@ -945,6 +966,7 @@ def main():
         image_sample_size=args.image_sample_size,
         enable_bucket=args.enable_bucket, enable_inpaint=False,
     )
+    limit_train_samples(train_dataset, args.max_train_samples)
 
     aspect_ratio_sample_size = {key : [x / 512 * args.video_sample_size for x in ASPECT_RATIO_512[key]] for key in ASPECT_RATIO_512.keys()}
     batch_sampler_generator = torch.Generator().manual_seed(args.seed)
@@ -1157,6 +1179,14 @@ def main():
             torch.cuda.empty_cache()
 
     epoch = first_epoch
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, text_encoder, tokenizer, transformer3d, args, config, accelerator, weight_dtype,
+                global_step,
+            )
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         if global_step >= args.max_train_steps:
             break
@@ -1345,7 +1375,7 @@ def main():
                                 "identical wrapping."
                             )
                             copy_only = global_step < args.ema_start_step
-                            decay = args.ema_weight
+                            decay = args.ema_decay
                             for p_ema, p_src in zip(ema_params, src_params):
                                 # use_orig_params=True can leave 0-numel views
                                 # on ranks that own no slice of a parameter.
@@ -1364,7 +1394,7 @@ def main():
                         if global_step < args.ema_start_step:
                             ema_transformer3d.load_state_dict(live_state, strict=True)
                         else:
-                            decay = args.ema_weight
+                            decay = args.ema_decay
                             ema_state = ema_transformer3d.state_dict()
                             with torch.no_grad():
                                 for k, v in ema_state.items():
@@ -1401,7 +1431,7 @@ def main():
                             torch.cuda.ipc_collect()
                         logger.info(f"Saved state to {save_path}")
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
                     with progress_bar.paused():
                         log_validation(
                             vae,

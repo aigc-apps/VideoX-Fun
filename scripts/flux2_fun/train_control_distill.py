@@ -64,7 +64,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoControlDataset, ImageVideoSampler,
                              RandomSampler, get_sample_transform,
@@ -76,7 +77,11 @@ from videox_fun.models import (AutoencoderKLFlux2, AutoProcessor,
                                Mistral3ForConditionalGeneration,
                                PixtralProcessor)
 from videox_fun.pipeline import Flux2ControlPipeline
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (FSDPEMA, ema_scope, get_process_group_handlers,
+                              get_validation_scheduler,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng, update_ema,
+                              add_training_precision_args,
                               defer_checkpoint_cleanup, register_checkpoint_hooks,
                               resume_from_checkpoint, save_checkpoint,
                               compute_mse_loss,
@@ -93,23 +98,6 @@ from videox_fun.utils import (add_training_precision_args,
 if is_wandb_available():
     import wandb
 
-def compute_empirical_mu(image_seq_len: int, num_steps: int) -> float:
-    a1, b1 = 8.73809524e-05, 1.89833333
-    a2, b2 = 0.00016927, 0.45666666
-
-    if image_seq_len > 4300:
-        mu = a2 * image_seq_len + b2
-        return float(mu)
-
-    m_200 = a2 * image_seq_len + b2
-    m_10 = a1 * image_seq_len + b1
-
-    a = (m_200 - m_10) / 190.0
-    b = m_200 - 200.0 * a
-    mu = a * num_steps + b
-
-    return float(mu)
-
 def calculate_shift(
     image_seq_len,
     base_seq_len: int = 256,
@@ -122,141 +110,6 @@ def calculate_shift(
     mu = image_seq_len * m + b
     return mu
 
-def _prepare_latent_ids(
-    latents: torch.Tensor,  # (B, C, H, W)
-):
-    r"""
-    Generates 4D position coordinates (T, H, W, L) for latent tensors.
-
-    Args:
-        latents (torch.Tensor):
-            Latent tensor of shape (B, C, H, W)
-
-    Returns:
-        torch.Tensor:
-            Position IDs tensor of shape (B, H*W, 4) All batches share the same coordinate structure: T=0,
-            H=[0..H-1], W=[0..W-1], L=0
-    """
-
-    batch_size, _, height, width = latents.shape
-
-    t = torch.arange(1)  # [0] - time dimension
-    h = torch.arange(height)
-    w = torch.arange(width)
-    l = torch.arange(1)  # [0] - layer dimension
-
-    # Create position IDs: (H*W, 4)
-    latent_ids = torch.cartesian_prod(t, h, w, l)
-
-    # Expand to batch: (B, H*W, 4)
-    latent_ids = latent_ids.unsqueeze(0).expand(batch_size, -1, -1)
-
-    return latent_ids
-
-def _patchify_latents(latents):
-    batch_size, num_channels_latents, height, width = latents.shape
-    latents = latents.view(batch_size, num_channels_latents, height // 2, 2, width // 2, 2)
-    latents = latents.permute(0, 1, 3, 5, 2, 4)
-    latents = latents.reshape(batch_size, num_channels_latents * 4, height // 2, width // 2)
-    return latents
-
-def _pack_latents(latents):
-    """
-    pack latents: (batch_size, num_channels, height, width) -> (batch_size, height * width, num_channels)
-    """
-
-    batch_size, num_channels, height, width = latents.shape
-    latents = latents.reshape(batch_size, num_channels, height * width).permute(0, 2, 1)
-
-    return latents
-
-def format_text_input(prompts: List[str], system_message: str = None):
-    # Remove [IMG] tokens from prompts to avoid Pixtral validation issues
-    # when truncation is enabled. The processor counts [IMG] tokens and fails
-    # if the count changes after truncation.
-    cleaned_txt = [prompt.replace("[IMG]", "") for prompt in prompts]
-
-    return [
-        [
-            {
-                "role": "system",
-                "content": [{"type": "text", "text": system_message}],
-            },
-            {"role": "user", "content": [{"type": "text", "text": prompt}]},
-        ]
-        for prompt in cleaned_txt
-    ]
-
-def _get_mistral_3_small_prompt_embeds(
-    text_encoder: Mistral3ForConditionalGeneration,
-    tokenizer: PixtralProcessor,
-    prompt: Union[str, List[str]],
-    dtype: Optional[torch.dtype] = None,
-    device: Optional[torch.device] = None,
-    max_sequence_length: int = 512,
-    # fmt: off
-    system_message: str = "You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object attribution and actions without speculation.",
-    # fmt: on
-    hidden_states_layers: List[int] = (10, 20, 30),
-):
-    dtype = text_encoder.dtype if dtype is None else dtype
-    device = text_encoder.device if device is None else device
-
-    prompt = [prompt] if isinstance(prompt, str) else prompt
-
-    # Format input messages
-    messages_batch = format_text_input(prompts=prompt, system_message=system_message)
-
-    # Process all messages at once
-    inputs = tokenizer.apply_chat_template(
-        messages_batch,
-        add_generation_prompt=False,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-        padding="max_length",
-        truncation=True,
-        max_length=max_sequence_length,
-    )
-
-    # Move to device
-    input_ids = inputs["input_ids"].to(device)
-    attention_mask = inputs["attention_mask"].to(device)
-
-    # Forward pass through the model
-    output = text_encoder(
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        output_hidden_states=True,
-        use_cache=False,
-    )
-
-    # Only use outputs from intermediate layers and stack them
-    out = torch.stack([output.hidden_states[k] for k in hidden_states_layers], dim=1)
-    out = out.to(dtype=dtype, device=device)
-
-    batch_size, num_channels, seq_len, hidden_dim = out.shape
-    prompt_embeds = out.permute(0, 2, 1, 3).reshape(batch_size, seq_len, num_channels * hidden_dim)
-
-    return prompt_embeds
-
-def _prepare_text_ids(
-    x: torch.Tensor,  # (B, L, D) or (L, D)
-    t_coord: Optional[torch.Tensor] = None,
-):
-    B, L, _ = x.shape
-    out_ids = []
-
-    for i in range(B):
-        t = torch.arange(1) if t_coord is None else t_coord[i]
-        h = torch.arange(1)
-        w = torch.arange(1)
-        l = torch.arange(L)
-
-        coords = torch.cartesian_prod(t, h, w, l)
-        out_ids.append(coords)
-
-    return torch.stack(out_ids)
 
 def encode_prompt(
     prompt: Union[str, List[str]],
@@ -275,7 +128,7 @@ def encode_prompt(
     prompt = [prompt] if isinstance(prompt, str) else prompt
 
     if prompt_embeds is None:
-        prompt_embeds = _get_mistral_3_small_prompt_embeds(
+        prompt_embeds = Flux2ControlPipeline._get_mistral_3_small_prompt_embeds(
             text_encoder=text_encoder,
             tokenizer=tokenizer,
             prompt=prompt,
@@ -289,7 +142,7 @@ def encode_prompt(
     prompt_embeds = prompt_embeds.repeat(1, num_images_per_prompt, 1)
     prompt_embeds = prompt_embeds.view(batch_size * num_images_per_prompt, seq_len, -1)
 
-    text_ids = _prepare_text_ids(prompt_embeds)
+    text_ids = Flux2ControlPipeline._prepare_text_ids(prompt_embeds)
     text_ids = text_ids.to(device)
     return prompt_embeds, text_ids
 
@@ -310,6 +163,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, accelerato
                 args.pretrained_model_name_or_path, 
                 subfolder="scheduler"
             )
+            scheduler = get_validation_scheduler(scheduler, args.validation_flow_shift)
             pipeline = Flux2ControlPipeline(
                 vae=vae, 
                 text_encoder=text_encoder,
@@ -337,7 +191,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, accelerato
                     height      = height,
                     width       = width,
                     generator   = generator,
-                    num_inference_steps = 20,
+                    guidance_scale = args.validation_guidance_scale,
+                    num_inference_steps = args.validation_num_inference_steps,
                     control_context_scale = 0.90,
                     control_image = control_image,
                 ).images
@@ -370,9 +225,6 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, accelerato
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
     parser.add_argument(
-        "--input_perturbation", type=float, default=0, help="The scale of input perturbation. Recommended 0.1."
-    )
-    parser.add_argument(
         "--pretrained_model_name_or_path",
         type=str,
         default=None,
@@ -385,12 +237,6 @@ def parse_args():
         default=None,
         required=False,
         help="Revision of pretrained model identifier from huggingface.co/models.",
-    )
-    parser.add_argument(
-        "--variant",
-        type=str,
-        default=None,
-        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
     )
     parser.add_argument(
         "--train_data_dir",
@@ -408,15 +254,7 @@ def parse_args():
             "A csv containing the training data. "
         ),
     )
-    parser.add_argument(
-        "--max_train_samples",
-        type=int,
-        default=None,
-        help=(
-            "For debugging purposes or quicker training, truncate the number of training examples to this "
-            "value if set."
-        ),
-    )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         "--validation_prompts",
         type=str,
@@ -437,18 +275,7 @@ def parse_args():
         default="sd-model-finetuned",
         help="The output directory where the model predictions and checkpoints will be written.",
     )
-    parser.add_argument(
-        "--cache_dir",
-        type=str,
-        default=None,
-        help="The directory where the downloaded models and datasets will be stored.",
-    )
     parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
-    parser.add_argument(
-        "--random_flip",
-        action="store_true",
-        help="whether to randomly flip images horizontally",
-    )
     parser.add_argument(
         "--use_came",
         action="store_true",
@@ -478,6 +305,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -530,6 +358,8 @@ def parse_args():
         ),
     )
     parser.add_argument("--use_ema", action="store_true", help="Whether to use EMA model.")
+    parser.add_argument("--ema_decay", type=float, default=0.99, help="EMA decay. Omit to keep the default for this trainer.")
+    parser.add_argument("--ema_start_step", type=int, default=0, help="Copy live weights for this many steps before averaging.")
     parser.add_argument(
         "--non_ema_revision",
         type=str,
@@ -553,20 +383,7 @@ def parse_args():
     parser.add_argument("--adam_weight_decay", type=float, default=1e-2, help="Weight decay to use.")
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
-    parser.add_argument("--push_to_hub", action="store_true", help="Whether or not to push the model to the Hub.")
     parser.add_argument("--hub_token", type=str, default=None, help="The token to use to push to the Model Hub.")
-    parser.add_argument(
-        "--prediction_type",
-        type=str,
-        default=None,
-        help="The prediction_type that shall be used for training. Choose between 'epsilon' or 'v_prediction' or leave `None`. If left to `None` the default prediction type of the scheduler: `noise_scheduler.config.prediciton_type` is chosen.",
-    )
-    parser.add_argument(
-        "--hub_model_id",
-        type=str,
-        default=None,
-        help="The name of the repository to keep in sync with the local `output_dir`.",
-    )
     parser.add_argument(
         "--logging_dir",
         type=str,
@@ -624,7 +441,6 @@ def parse_args():
             ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
         ),
     )
-    parser.add_argument("--noise_offset", type=float, default=0, help="The scale of noise offset.")
     parser.add_argument(
         "--validation_epochs",
         type=int,
@@ -637,6 +453,10 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=20, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=4.0, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
     parser.add_argument(
         "--tracker_project_name",
         type=str,
@@ -647,9 +467,6 @@ def parse_args():
         ),
     )
     
-    parser.add_argument(
-        "--snr_loss", action="store_true", help="Whether or not to use snr_loss."
-    )
     parser.add_argument(
         "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
     )
@@ -804,6 +621,12 @@ def parse_args():
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if not 0 <= args.ema_decay < 1:
+        parser.error("--ema_decay must be in [0, 1).")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     parse_trainable_module_learning_rates(args, parser)
@@ -841,6 +664,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -1074,6 +898,7 @@ def main():
         enable_camera_info=False,
         enable_subject_info=False,
     )
+    limit_train_samples(train_dataset, args.max_train_samples)
 
     def worker_init_fn(_seed):
         _seed = _seed * 256
@@ -1192,6 +1017,23 @@ def main():
     )
     # Prepare everything with our `accelerator`.
     generator_transformer3d.requires_grad_(True)
+    ema_generator = None
+    if args.use_ema:
+        if zero_stage == 3:
+            raise NotImplementedError("DeepSpeed ZeRO-3 does not support generator EMA.")
+        if args.use_fsdp:
+            ema_module = Flux2ControlTransformer2DModel.from_config(generator_transformer3d.config)
+            ema_generator = FSDPEMA(
+                ema_module, source=generator_transformer3d, accelerator=accelerator,
+                fsdp_plugin=fsdp_plugin, decay=args.ema_decay,
+            )
+        else:
+            ema_generator = EMAModel(
+                generator_transformer3d.parameters(), decay=args.ema_decay,
+                model_cls=Flux2ControlTransformer2DModel, model_config=generator_transformer3d.config,
+            )
+            ema_generator.to(device=accelerator.device, dtype=torch.float32)
+
     generator_transformer3d, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
         generator_transformer3d, optimizer, train_dataloader, lr_scheduler
     )
@@ -1253,7 +1095,7 @@ def main():
     register_checkpoint_hooks(
         accelerator, args, sampler=batch_sampler.sampler, get_epoch=lambda: epoch,
         sharded=fsdp_stage != 0 or zero_stage == 3, weight_dtype=weight_dtype,
-        model_cls=Flux2ControlTransformer2DModel,
+        model_cls=Flux2ControlTransformer2DModel, ema_model=ema_generator,
     )
     global_step, first_epoch = resume_from_checkpoint(accelerator, args, num_update_steps_per_epoch)
 
@@ -1279,6 +1121,14 @@ def main():
     denoising_step_list = noise_scheduler.timesteps[args.train_sampling_steps - torch.tensor(args.denoising_step_indices_list)]
 
     epoch = first_epoch
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, text_encoder, tokenizer, generator_transformer3d, args, accelerator, weight_dtype,
+                global_step,
+            )
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         train_cfg_loss = 0.0
         train_loss = 0.0
@@ -1326,9 +1176,9 @@ def main():
 
                     # Control Latents
                     control_latents = _batch_encode_vae(control_pixel_values)
-                    control_latents = _patchify_latents(control_latents)
+                    control_latents = Flux2ControlPipeline._patchify_latents(control_latents)
                     control_latents = ((control_latents - latents_bn_mean) / latents_bn_std).to(dtype=weight_dtype)
-                    control_latents = _pack_latents(control_latents)
+                    control_latents = Flux2ControlPipeline._pack_latents(control_latents)
 
                     for bs_index in range(control_latents.size()[0]):
                         if rng is None:
@@ -1340,8 +1190,8 @@ def main():
 
                     mask = rearrange(mask, "b f c h w -> b c f h w").squeeze(2)
                     mask_conditions = F.interpolate(1 - mask, size=latents.size()[-2:], mode='nearest').to(accelerator.device, weight_dtype)
-                    mask_conditions = _patchify_latents(mask_conditions)
-                    mask_conditions = _pack_latents(mask_conditions)
+                    mask_conditions = Flux2ControlPipeline._patchify_latents(mask_conditions)
+                    mask_conditions = Flux2ControlPipeline._pack_latents(mask_conditions)
 
                     t2v_flag = [(_mask == 1).all() for _mask in mask]
                     new_t2v_flag = []
@@ -1354,9 +1204,9 @@ def main():
                     
                     # Encode inpaint latents.
                     mask_latents = _batch_encode_vae(mask_pixel_values)
-                    mask_latents = _patchify_latents(mask_latents)
+                    mask_latents = Flux2ControlPipeline._patchify_latents(mask_latents)
                     mask_latents = ((mask_latents - latents_bn_mean) / latents_bn_std).to(dtype=weight_dtype)
-                    mask_latents = _pack_latents(mask_latents)
+                    mask_latents = Flux2ControlPipeline._pack_latents(mask_latents)
                     mask_latents = t2v_flag[:, None, None] * mask_latents
 
                     inpaint_latents = torch.concat([mask_conditions, mask_latents], dim=2)
@@ -1396,10 +1246,10 @@ def main():
                     torch.cuda.empty_cache()
 
                 bsz, channel, height, width = latents.size()
-                latents = _patchify_latents(latents)
-                latent_image_ids = _prepare_latent_ids(latents)
+                latents = Flux2ControlPipeline._patchify_latents(latents)
+                latent_image_ids = Flux2ControlPipeline._prepare_latent_ids(latents)
                 latents = ((latents - latents_bn_mean) / latents_bn_std).to(dtype=weight_dtype)
-                latents = _pack_latents(latents)
+                latents = Flux2ControlPipeline._pack_latents(latents)
 
                 noise = torch.randn(latents.size(), device=latents.device, generator=torch_rng, dtype=weight_dtype)
                 # handle guidance
@@ -1507,6 +1357,8 @@ def main():
                 if accelerator.sync_gradients:
                     accelerator.clip_grad_norm_(trainable_params, args.max_grad_norm)
                 optimizer.step()
+                if ema_generator is not None and accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
+                    update_ema(ema_generator, generator_transformer3d.parameters(), global_step, args.ema_start_step)
                 lr_scheduler.step()
                 optimizer.zero_grad()
 
@@ -1545,8 +1397,8 @@ def main():
                             torch.cuda.ipc_collect()
                         logger.info(f"Saved state to {save_path}")
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
-                    with progress_bar.paused():
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                    with progress_bar.paused(), ema_scope(ema_generator, generator_transformer3d.parameters()):
                         log_validation(
                             vae,
                             text_encoder,
@@ -1565,7 +1417,7 @@ def main():
                 break
 
         if args.validation_prompts is not None and epoch % args.validation_epochs == 0:
-            with progress_bar.paused():
+            with progress_bar.paused(), ema_scope(ema_generator, generator_transformer3d.parameters()):
                 log_validation(
                     vae,
                     text_encoder,

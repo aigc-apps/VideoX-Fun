@@ -197,7 +197,7 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
   --shift=5.0 \
   --discrete_cd_N=48 \
   --guidance_scale=3.0 \
-  --ema_weight=0.99 \
+  --ema_decay=0.99 \
   --ema_start_step=200 \
   --trainable_modules "."
 ```
@@ -262,7 +262,7 @@ bash scripts/wan2.1_causal_forcing/train_causal_consistency_distill.sh
 | `--shift` | `FlowMatchEulerDiscreteScheduler` 的 shift 值（Causal-Forcing 默认 5.0） | 5.0 |
 | `--discrete_cd_N` | 一致性调度器的离散时间步数量 | 48 |
 | `--guidance_scale` | EMA teacher 使用的 CFG 引导强度 | 3.0 |
-| `--ema_weight` | EMA 衰减率（一致性目标 generator 副本，设为 <=0 禁用） | 0.99 |
+| `--ema_decay` | EMA 衰减率（一致性目标 generator 副本，设为 <=0 禁用） | 0.99 |
 | `--ema_start_step` | EMA 跟踪启动前的等待步数 | 200 |
 
 > **CCD 工作原理**：对每个训练样本，CCD 执行以下步骤：

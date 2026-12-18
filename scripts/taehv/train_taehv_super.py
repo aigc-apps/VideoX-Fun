@@ -51,6 +51,7 @@ for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
 from videox_fun.data import (
+    limit_train_samples,
     ASPECT_RATIO_512,
     AspectRatioBatchImageVideoSampler,
     ImageVideoSampler,
@@ -60,7 +61,10 @@ from videox_fun.data import (
     get_closest_ratio,
 )
 from videox_fun.models import AutoencoderKLWan3_8, AutoencoderTinyWan
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (get_process_group_handlers,
+                              positive_int,
+                              preserve_validation_rng, update_ema,
+                              add_training_precision_args,
                               FSDPEMA, PauseAwareTqdm,
                               build_trainable_optimizer_groups,
                               configure_gradient_checkpointing_save_on_cpu,
@@ -401,12 +405,6 @@ def log_validation(vae, tae, args, accelerator, weight_dtype, global_step,
 def parse_args():
     parser = argparse.ArgumentParser(description="Training script for the Wan2.2 Super decoder.")
     parser.add_argument(
-        "--config_path",
-        type=str,
-        default="config/wan2.2/wan_civitai_5b.yaml",
-        help="Path to the Wan2.2 model config yaml; vae_kwargs configures the frozen official VAE.",
-    )
-    parser.add_argument(
         "--pretrained_model_name_or_path",
         type=str,
         default=None,
@@ -426,7 +424,7 @@ def parse_args():
         help=("A JSON array containing the training video metadata."),
     )
     parser.add_argument(
-        "--max_train_samples", type=int, default=None,
+        "--max_train_samples", type=positive_int, default=None,
         help="Limit the number of training examples for debugging or shorter runs.",
     )
     parser.add_argument(
@@ -436,6 +434,7 @@ def parse_args():
         help="The output directory where the model predictions and checkpoints will be written.",
     )
     parser.add_argument("--seed", type=int, default=42, help="A seed for reproducible training.")
+    parser.add_argument("--use_came", action="store_true", help="Whether or not to use CAME optimizer.")
     parser.add_argument(
         "--train_batch_size", type=int, default=1, help="Batch size (per device) for the training dataloader."
     )
@@ -454,6 +453,17 @@ def parse_args():
         type=int,
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
+    )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
+    parser.add_argument(
+        "--gradient_checkpointing",
+        action="store_true",
+        help="Recompute TAE memory blocks during backward to reduce activation memory.",
+    )
+    parser.add_argument(
+        "--gradient_checkpointing_save_on_cpu",
+        action="store_true",
+        help="Save tensors from active gradient checkpoint calls on CPU to reduce accelerator memory.",
     )
     parser.add_argument(
         "--learning_rate",
@@ -488,7 +498,6 @@ def parse_args():
         help="Final LR / peak LR for the cosine scheduler (stage 4a: 1e-6 / 5e-6).",
     )
     parser.add_argument("--use_8bit_adam", action="store_true", help="Whether or not to use 8-bit Adam from bitsandbytes.")
-    parser.add_argument("--use_came", action="store_true", help="Whether or not to use CAME optimizer.")
     parser.add_argument(
         "--allow_tf32",
         action="store_true",
@@ -503,6 +512,7 @@ def parse_args():
         default=0.999,
         help="EMA decay for decoder parameters.",
     )
+    parser.add_argument("--ema_start_step", type=int, default=0, help="Copy live weights for this many steps before averaging.")
     parser.add_argument(
         "--dataloader_num_workers",
         type=int,
@@ -557,9 +567,10 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
     parser.add_argument(
         "--validation_n_frames",
-        type=int,
+        type=positive_int,
         default=81,
         help="Validation clip length, 4k+1.",
     )
@@ -602,15 +613,9 @@ def parse_args():
     parser.add_argument(
         "--video_sample_stride",
         type=int,
-        default=1,
-        help="Sample stride of the video.",
-    )
-    parser.add_argument(
-        "--video_sample_strides",
         nargs="+",
-        type=int,
-        default=None,
-        help="Optional per-video random sampling strides; one is drawn for every clip.",
+        default=[1],
+        help="Use one fixed video stride or sample from several strides for each clip.",
     )
     parser.add_argument(
         "--video_sample_n_frames",
@@ -619,11 +624,43 @@ def parse_args():
         help="Num frame of video. Must be 4k+1 to match the causal temporal compression.",
     )
     parser.add_argument(
+        "--config_path",
+        type=str,
+        default="config/wan2.2/wan_civitai_5b.yaml",
+        help="Path to the Wan2.2 model config yaml; vae_kwargs configures the frozen official VAE.",
+    )
+    parser.add_argument(
         "--tae_path",
         type=str,
         default=None,
         help="Optional Super weights to warm-start from (taew2_2_super.pth/.safetensors, a directory, "
              "or a previous checkpoint-xxx/taehv dir). If not given, train from scratch.",
+    )
+    parser.add_argument(
+        "--save_state", action="store_true", help="Whether to save accelerator state."
+    )
+    parser.add_argument(
+        '--trainable_modules',
+        nargs='+',
+        default=["model.decoder"],
+        help='Enter a list of trainable modules. Defaults to the Super decoder only, since the '
+             'TAE encoder is unused when official latents feed the decoder directly.',
+    )
+    parser.add_argument(
+        '--trainable_modules_low_learning_rate',
+        nargs='+',
+        default=[],
+        help='Trainable module substrings for the low learning rate.',
+    )
+    parser.add_argument(
+        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
+    )
+    parser.add_argument(
+        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
+    )
+    parser.add_argument(
+        "--low_vram", action="store_true", help="Whether enable low_vram mode (keep the frozen "
+        "official VAE on CPU between encoding steps)."
     )
     parser.add_argument(
         "--from_scratch",
@@ -683,16 +720,6 @@ def parse_args():
         help="Checkpoint perceptual feature computation.",
     )
     parser.add_argument(
-        "--gradient_checkpointing",
-        action="store_true",
-        help="Recompute TAE memory blocks during backward to reduce activation memory.",
-    )
-    parser.add_argument(
-        "--gradient_checkpointing_save_on_cpu",
-        action="store_true",
-        help="Save tensors from active gradient checkpoint calls on CPU to reduce accelerator memory.",
-    )
-    parser.add_argument(
         "--grid_period",
         type=int,
         default=16,
@@ -710,35 +737,10 @@ def parse_args():
         default=1.05,
         help="Maximum grid loss relative to the first validation.",
     )
-    parser.add_argument(
-        '--trainable_modules',
-        nargs='+',
-        default=["model.decoder"],
-        help='Enter a list of trainable modules. Defaults to the Super decoder only, since the '
-             'TAE encoder is unused when official latents feed the decoder directly.',
-    )
-    parser.add_argument(
-        '--trainable_modules_low_learning_rate',
-        nargs='+',
-        default=[],
-        help='Trainable module substrings for the low learning rate.',
-    )
-    parser.add_argument(
-        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
-    )
-    parser.add_argument(
-        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
-    )
-    parser.add_argument(
-        "--low_vram", action="store_true", help="Whether enable low_vram mode (keep the frozen "
-        "official VAE on CPU between encoding steps)."
-    )
-    parser.add_argument(
-        "--save_state", action="store_true", help="Whether to save accelerator state."
-    )
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     parse_trainable_module_learning_rates(args, parser)
@@ -755,22 +757,22 @@ def parse_args():
         parser.error("--use_8bit_adam and --use_came cannot be used together")
     if args.from_scratch and (args.tae_path or args.resume_from_checkpoint):
         parser.error("--from_scratch cannot be combined with weight initialization or resume")
-    if args.max_train_samples is not None and args.max_train_samples < 1:
-        parser.error("max_train_samples must be positive")
     if args.max_train_steps is not None and args.max_train_steps < 1:
         parser.error("max_train_steps must be positive")
     if min(args.num_train_epochs, args.train_batch_size, args.vae_mini_batch,
-           args.gradient_accumulation_steps, args.checkpointing_steps, args.video_sample_stride,
+           args.gradient_accumulation_steps, args.checkpointing_steps, min(args.video_sample_stride),
            args.feature_batch_size, args.grid_period) < 1:
         parser.error("Epochs, batch sizes, checkpoint interval, stride and grid period must be positive")
     if min(args.dataloader_num_workers, args.validation_steps, args.validation_max_samples, args.lr_warmup_steps) < 0:
         parser.error("Workers, validation intervals/sample cap and warmup cannot be negative")
-    if args.video_sample_strides is not None and (not args.video_sample_strides or min(args.video_sample_strides) < 1):
-        parser.error("video_sample_strides must be positive")
+    if len(args.video_sample_stride) == 1:
+        args.video_sample_stride = args.video_sample_stride[0]
     if args.checkpoints_total_limit is not None and args.checkpoints_total_limit < 1:
         parser.error("checkpoints_total_limit must be positive")
     if not 0 <= args.ema_decay < 1 or not 0 <= args.adam_beta1 < 1 or not 0 <= args.adam_beta2 < 1:
         parser.error("Invalid EMA decay or Adam betas")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
     if args.adam_weight_decay < 0:
         parser.error("Adam weight decay cannot be negative")
     if not 0 <= args.lr_min_ratio <= 1:
@@ -791,6 +793,7 @@ def main():
     logging_dir = os.path.join(args.output_dir, args.logging_dir)
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=None if args.report_to == "none" else args.report_to,
@@ -942,9 +945,6 @@ def main():
                     json.dump(trainer_state, file, indent=2)
             main_process_io(accelerator, save_export, synchronize=True)
             del state_dict
-            if args.use_ema:
-                # FSDPEMA.save_pretrained runs a FULL_STATE_DICT all-gather, so every rank joins.
-                ema_tae.save_pretrained(os.path.join(output_dir, "taehv_ema"))
         elif accelerator.is_main_process:
             accelerator.unwrap_model(models[0]).save_pretrained(os.path.join(output_dir, "taehv"))
             with open(os.path.join(output_dir, "trainer_state.json"), "w") as file:
@@ -953,9 +953,6 @@ def main():
                 weights.pop()
 
     def load_model_hook(models, input_dir):
-        if sharded and args.use_ema:
-            # Collective: every rank feeds the full state dict and FSDP scatters it into local shards.
-            ema_tae.load_pretrained(os.path.join(input_dir, "taehv_ema"))
         # Under FSDP/DeepSpeed the framework restores the sharded weights itself and hands this hook an
         # empty list, so the loop runs zero times; under DDP it reloads the taehv/ export as before.
         for i in range(len(models)):
@@ -987,13 +984,11 @@ def main():
     train_dataset = VideoDataset(
         args.train_data_meta, args.train_data_dir,
         sample_size=args.video_sample_size,
-        sample_stride=args.video_sample_strides or args.video_sample_stride,
+        sample_stride=args.video_sample_stride,
         sample_n_frames=args.video_sample_n_frames,
         enable_bucket=True, enable_inpaint=False, text_drop_ratio=0,
     )
-    if args.max_train_samples is not None:
-        train_dataset.dataset = train_dataset.dataset[:args.max_train_samples]
-        train_dataset.length = len(train_dataset.dataset)
+    limit_train_samples(train_dataset, args.max_train_samples)
     if not len(train_dataset):
         raise ValueError("Training set is empty")
 
@@ -1189,9 +1184,12 @@ def main():
     epoch = first_epoch
     if accelerator.is_main_process:
         OmegaConf.save(OmegaConf.create(vars(args)), os.path.join(args.output_dir, f"args-step-{global_step}.yaml"))
-    if validation_dataloader is not None and selection_state["reference"] is None:
-        log_validation(vae, tae, args, accelerator, weight_dtype, global_step,
-                       criterion, validation_dataloader, selection_state, ema_tae, sharded)
+    if validation_dataloader is not None and (
+        selection_state["reference"] is None or (args.validation_before_training and global_step == 0)
+    ):
+        with preserve_validation_rng(accelerator.device):
+            log_validation(vae, tae, args, accelerator, weight_dtype, global_step,
+                           criterion, validation_dataloader, selection_state, ema_tae, sharded)
 
     progress_bar = PauseAwareTqdm(
         range(0, args.max_train_steps), initial=initial_global_step, desc="Steps",
@@ -1254,7 +1252,7 @@ def main():
                     if args.use_ema:
                         # FSDPEMA pairs with the full model's shards; the decoder-only EMAModel steps on
                         # the decoder params captured before prepare().
-                        ema_tae.step(tae.parameters() if args.use_fsdp else trainable_params)
+                        update_ema(ema_tae, tae.parameters() if args.use_fsdp else trainable_params, global_step, args.ema_start_step, args.ema_decay)
 
             resume_step = step + 1
             if accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:

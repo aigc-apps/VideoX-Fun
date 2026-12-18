@@ -266,6 +266,11 @@ accelerate launch --use_deepspeed --deepspeed_config_file config/zero_stage2_con
 | `--target_name` | Components/modules to apply LoRA, comma-separated | `q,k,v,ffn.0,ffn.2` |
 | `--use_peft_lora` | Use PEFT module to add LoRA (more memory-efficient) | - |
 | `--validation_steps` | Run validation every N steps | 100 |
+| `--max_train_samples` | Train on the first N samples. Omit to use all samples | Unset |
+| `--distributed_timeout` | Distributed process group timeout in seconds | Backend default |
+| `--use_ema` | Validate with EMA and save both live and averaged adapters | Off |
+| `--ema_decay` | EMA decay | 0.99 |
+| `--ema_start_step` | Copy live weights for this many steps before averaging | 0 |
 | `--validation_epochs` | Run validation every N epochs | 100 |
 | `--validation_prompts` | Prompts for validating video generation | `"A brown dog shaking head..."` |
 | `--validation_paths` | Reference image paths for I2V validation (i2v mode only) | `"asset/1.png"` |
@@ -297,6 +302,11 @@ You can configure validation parameters to periodically generate test videos dur
 | Parameter | Description | Recommended Value |
 |-----------|-------------|-------------------|
 | `--validation_steps` | Run validation every N steps | 100 |
+| `--validation_before_training` | Generate reference samples at step 0 of a new run | Off |
+| `--validation_num_inference_steps` | Validation denoising steps | 25 |
+| `--validation_n_frames` | Validation video length in frames | Training length |
+| `--validation_guidance_scale` | Guidance scale for validation | 4.5 |
+| `--validation_flow_shift` | Override the fixed shift for validation only | Scheduler default |
 | `--validation_epochs` | Run validation every N epochs | 100 |
 | `--validation_prompts` | Prompts for video generation validation | English prompts |
 | `--validation_paths` | Reference image paths for I2V validation (i2v/inpaint mode only) | `"asset/1.png"` |

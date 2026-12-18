@@ -185,7 +185,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv.py \
   --train_data_dir="$DATASET_NAME" \
   --train_data_meta="$DATASET_META_NAME" \
   --fix_sample_size 720 1280 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --video_sample_n_frames=25 \
   --validation_n_frames=49 \
   --train_batch_size=1 \
@@ -248,8 +248,7 @@ export TAE_PATH="taew2_1.safetensors"
 | `--train_data_meta` | 训练数据元文件 | `datasets/X-Fun-Videos-Demo/metadata_add_width_height.json` |
 | `--train_batch_size` | 每卡批次大小 | 1 |
 | `--video_sample_size` | 训练分辨率 | 512 |
-| `--video_sample_stride` | 视频采样步幅 | 1 |
-| `--video_sample_strides` | 空格分隔的候选步幅，每个片段随机抽取一个（覆盖 `--video_sample_stride`） | `None` |
+| `--video_sample_stride` | 单个值固定采样间隔，多个值时每个视频片段随机选一个 | 1 |
 | `--video_sample_n_frames` | 采样帧数，**必须为 4k+1**（33、49、81……） | 33 |
 | `--vae_mini_batch` | teacher VAE 编码时的迷你批次大小 | 1 |
 | `--gradient_accumulation_steps` | 梯度累积步数 | 1 |
@@ -282,7 +281,7 @@ export TAE_PATH="taew2_1.safetensors"
 - `video_sample_size` 设置方形训练画布；配合 `--enable_bucket` 可按原始宽高比训练。
 - `--fix_sample_size 720 1280` 固定非方形画布（等比缩放 + 中心裁剪）；配合 `--enable_bucket` 时按批生效，`video_sample_size` 会提升到 `max(fix_sample_size)`。
 - `video_sample_n_frames` 必须满足 `4k+1`（如 33、49、81），因为完整 VAE 与 TAE 都是因果 4 倍时间压缩。
-- `--video_sample_strides 1 2 3` 会为每个片段随机抽取一个时间步幅（多尺度时间增广）；步幅越大请求的帧数越少，因此单个片段覆盖的时间跨度基本不变。
+- `--video_sample_stride 1 2 3` 会为每个片段随机抽取一个时间步幅（多尺度时间增广）；步幅越大请求的帧数越少，因此单个片段覆盖的时间跨度基本不变。
 
 ### 3.4 训练验证
 

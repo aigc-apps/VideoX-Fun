@@ -11,8 +11,8 @@
 # Training is *data-free* (Algorithm 3 of the paper): no target video is ever read. Each rank carries one
 # trajectory, rolls it forward with the student's own predictions, and resets to fresh noise and a fresh prompt
 # when it reaches the end of the grid. The conditioning is either pre-encoded (`--enable_preprocess_training`,
-# which keeps the 62 GB conditioner out of the run) or encoded on the fly from an annotation JSON; `ref2va`
-# supports both, its on-the-fly route additionally VAE-encoding each request's reference latents.
+# which skips Qwen3-VL unless prompt validation is enabled) or encoded on the fly from an annotation JSON.
+# The online `ref2va` route also encodes the references with the video and audio VAEs.
 # FSDP / DeepSpeed follow `scripts/minimax_h3/train_lora.py`: the plugin is read off Accelerator, ZeRO-3
 # skips `zero.Init` on the frozen VAEs, FSDP stage 3 / ZeRO-3 resume through `accelerator.save_state`, and the
 # student / teacher forwards always go through the prepared wrapper so a sharded 33 B backbone all-gathers.
@@ -45,6 +45,7 @@ import gc
 import json
 import logging
 import math
+import copy
 import os
 import sys
 import time
@@ -80,7 +81,8 @@ from generate_ref2va_request_cache import load_requests, parse_reference
 # `generate_ref2va_request_cache.py` does.
 from train_lora import encode_prompt, encode_reference_latents_for_training
 
-from videox_fun.data import (BatchSampler, ImageVideoSafetensorsDataset,
+from videox_fun.data import (limit_train_samples,
+                             BatchSampler, ImageVideoSafetensorsDataset,
                              RandomSampler, TextDataset)
 from videox_fun.models import (AutoencoderKLMiniMaxH3,
                                AutoencoderKLMiniMaxH3Audio,
@@ -96,7 +98,10 @@ from videox_fun.pipeline.pipeline_minimax_h3 import (
     build_packed_sequence, build_ref2va_packed_sequence, build_row_timesteps,
     check_ref2va_references, normalize_ref2va_references,
     patchify_video_latents, video_latent_num_frames)
-from videox_fun.utils import (PDD_EMA_WEIGHTS_NAME, PDD_LEGACY_LIVE_WEIGHTS_NAME,
+from videox_fun.utils import (get_process_group_handlers,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng, update_ema,
+                              PDD_EMA_WEIGHTS_NAME, PDD_LEGACY_LIVE_WEIGHTS_NAME,
                               PDD_WEIGHTS_NAME, LoRALinear, MiniMaxH3Scheduler,
                               PDDParallelHead, PauseAwareTqdm,
                               add_training_precision_args, compute_mse_loss,
@@ -117,7 +122,7 @@ warnings.filterwarnings("ignore", message="The passed generator was created on")
 
 # The `ref2va` request cache flattens its ragged reference structure into tensors (safetensors holds tensors only):
 # the per-reference kind / has-audio pair becomes two int vectors and the per-reference latents become indexed
-# tensors under a count. This maps the kind id back to the string `Ref2VATrajectory` and `log_validation` expect.
+# tensors under a count. This maps the kind id back to the string `Ref2VATrajectory` expects.
 _REFERENCE_KINDS = ("image", "video", "audio")
 
 
@@ -126,8 +131,7 @@ def reconstruct_cache_entry(state_dict, train_mode):
 
     `ImageVideoSafetensorsDataset.__getitem__` returns the raw tensor dict written by `generate_prompt_cache.py`
     (`fl2va`) or `generate_ref2va_request_cache.py` (`ref2va`); this restores the `{prompt_embeds, text_token_tags}`
-    (plus, for `ref2va`, `{reference_kinds, condition_latents, audio_condition_latents}`) shape the trajectories and
-    validation consume, so both are agnostic to how the cache was serialized.
+    (plus, for `ref2va`, `{reference_kinds, condition_latents, audio_condition_latents}`) shape used by the training trajectories.
     """
     entry = {
         "prompt_embeds": state_dict["prompt_embeds"],
@@ -310,41 +314,18 @@ logger = get_logger(__name__, log_level="INFO")
 
 
 def log_validation(
-    vae, audio_vae, transformer, scheduler, audio_scheduler, args, accelerator, val_cache, global_step,
+    vae, audio_vae, text_encoder, tokenizer, processor, transformer,
+    scheduler, audio_scheduler, args, accelerator, global_step,
 ):
-    r"""
-    Render every validation cache entry with the student at `--validation_nfe` and save the mp4 (video + audio)
-    next to the run. Each entry is already-cached Qwen3-VL conditioning, so no text encoder is loaded here.
-
-    PDD generation is an ordinary Euler loop over the *block boundaries* of the grid: those boundaries are exactly
-    the schedule `MiniMaxH3Scheduler` builds for `NFE` steps, so the released pipeline drives the student unchanged
-    and the only PDD-specific work is arming the heads before each step.
-    """
     sharded = (
         getattr(accelerator.state, "fsdp_plugin", None) is not None
         or getattr(accelerator.state, "deepspeed_plugin", None) is not None
     )
+    # Every sharded rank must run the same number of forwards. Pad the last round without saving duplicates.
+    num_prompts = len(args.validation_prompts)
+    num_samples = num_prompts
     if sharded:
-        # Under FSDP / DeepSpeed every forward all-gathers the sharded params, so it is a *collective* that all ranks
-        # must enter the same number of times. Splitting the entries by `index % num_processes` gives ranks different
-        # counts whenever `len(val_cache)` is not a multiple of `num_processes` (2 entries over 4 ranks leaves ranks 2
-        # and 3 with nothing to render); a rank that returns early never joins the all-gather the others block on, and
-        # NCCL times out. So every rank walks the same `ceil(len / ranks)` rounds, cycling the entry list, and writes
-        # a file only for the entries it owns (`index < len`) — the extra cycles are collective ballast that keep the
-        # ranks in lockstep, not duplicate renders.
-        num_rounds = math.ceil(len(val_cache) / accelerator.num_processes)
-        assigned = []
-        for round_index in range(num_rounds):
-            index = round_index * accelerator.num_processes + accelerator.process_index
-            assigned.append((index, val_cache[index % len(val_cache)], index < len(val_cache)))
-    else:
-        assigned = [
-            (index, entry, True)
-            for index, entry in enumerate(val_cache)
-            if index % accelerator.num_processes == accelerator.process_index
-        ]
-        if not assigned:
-            return
+        num_samples = math.ceil(num_prompts / accelerator.num_processes) * accelerator.num_processes
 
     pipeline = None
     try:
@@ -353,61 +334,58 @@ def log_validation(
             config = {"pdd_num_steps": args.pdd_num_steps, "pdd_block_size": args.pdd_block_size}
             student = accelerator.unwrap_model(transformer)
 
+            # Build the PDD sampling plan with the same shift as the validation pipeline.
+            scheduler = copy.deepcopy(scheduler)
+            audio_scheduler = copy.deepcopy(audio_scheduler)
+            if args.validation_flow_shift is not None:
+                scheduler.set_shift(args.validation_flow_shift)
+
+            vae.to(accelerator.device)
+            audio_vae.to(accelerator.device)
+            if args.low_vram and not sharded:
+                text_encoder.to(accelerator.device)
             pipeline = MiniMaxH3Pipeline(
                 vae=vae,
                 audio_vae=audio_vae,
-                text_encoder=None,
-                tokenizer=None,
-                processor=None,
-                transformer=transformer,
+                text_encoder=text_encoder,
+                tokenizer=tokenizer,
+                processor=processor,
+                transformer=transformer if sharded else student,
                 scheduler=scheduler,
                 audio_scheduler=audio_scheduler,
             )
-            # Avoid `.to()` on an FSDP / DeepSpeed wrapper: it rematerializes FlatParameters on every rank.
-            if not sharded:
-                pipeline = pipeline.to(accelerator.device)
-            vae.to(accelerator.device)
-            audio_vae.to(accelerator.device)
             os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
 
-            for index, entry, owner in assigned:
-                callback = pdd_step_callback(student, scheduler, audio_scheduler, config, args.validation_nfe)
-                if args.seed is None:
-                    generator = None
-                else:
-                    prompt_seed = args.seed + index
-                    generator = torch.Generator(device=accelerator.device).manual_seed(prompt_seed)
-                    logger.info(f"Rank {accelerator.process_index} prompt {index} using seed: {prompt_seed}")
+            for i in range(accelerator.process_index, num_samples, accelerator.num_processes):
+                index = i % num_prompts
+                references = None
+                if args.validation_references:
+                    references = [parse_reference(item) for item in args.validation_references[index]]
 
-                call_kwargs = dict(
-                    prompt=None,
-                    prompt_embeds=entry["prompt_embeds"],
-                    text_token_tags=entry["text_token_tags"],
+                generator = None
+                if args.seed is not None:
+                    generator = torch.Generator(device=accelerator.device).manual_seed(args.seed + index)
+
+                callback = pdd_step_callback(student, scheduler, audio_scheduler, config, args.validation_num_inference_steps)
+                output = pipeline(
+                    prompt=args.validation_prompts[index],
+                    references=references,
                     height=args.video_sample_height,
                     width=args.video_sample_width,
-                    num_frames=args.video_sample_n_frames,
-                    num_inference_steps=args.validation_nfe,
+                    num_frames=args.validation_n_frames,
+                    guidance_scale=args.validation_guidance_scale,
+                    num_inference_steps=args.validation_num_inference_steps,
                     generator=generator,
                     output_type="pt",
                     callback_on_step_end=callback,
                 )
-                if args.train_mode == "ref2va":
-                    call_kwargs.update(
-                        normalized_references=[
-                            SimpleNamespace(kind=kind, has_audio=has_audio) for kind, has_audio in entry["reference_kinds"]
-                        ],
-                        condition_latents=entry["condition_latents"],
-                        audio_condition_latents=entry["audio_condition_latents"],
-                    )
-
-                output = pipeline(**call_kwargs)
-                if owner:
+                if i < num_prompts:
                     save_videos_with_audio_grid(
                         output.videos,
                         output.audio,
                         os.path.join(
                             args.output_dir,
-                            f"sample/sample-{global_step}-prompt{index}-{args.train_mode}-nfe{args.validation_nfe}.mp4",
+                            f"sample/sample-{global_step}-prompt{index}-{args.train_mode}-nfe{args.validation_num_inference_steps}.mp4",
                         ),
                         fps=24,
                         audio_sample_rate=output.sampling_rate,
@@ -418,6 +396,8 @@ def log_validation(
         logger.exception(f"Validation failed on rank {accelerator.process_index}: {e}")
     finally:
         del pipeline
+        if args.low_vram and not sharded:
+            text_encoder.to("cpu")
         vae.to(accelerator.device if not args.low_vram else "cpu")
         audio_vae.to(accelerator.device if not args.low_vram else "cpu")
         gc.collect()
@@ -459,6 +439,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -473,7 +454,13 @@ def parse_args():
         "--learning_rate",
         type=float,
         default=1e-5,
-        help="Initial learning rate (after the potential warmup period) to use.",
+        help="Learning rate for the parallel output heads.",
+    )
+    parser.add_argument(
+        "--lora_adapter_learning_rate", "--lora_learning_rate",
+        type=float,
+        default=1e-4,
+        help="Learning rate for the LoRA adapters in the transformer blocks.",
     )
     parser.add_argument(
         "--scale_lr",
@@ -634,11 +621,31 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--validation_prompts",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Generate validation clips from these prompts. This loads Qwen3-VL even with cached training data.",
+    )
+    parser.add_argument(
+        "--validation_references",
+        type=str,
+        nargs="+",
+        action="append",
+        help="For ref2va, pass one group of image=path, video=path or audio=path references per validation prompt.",
+    )
+    parser.add_argument(
         "--validation_steps",
         type=int,
         default=50,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_num_inference_steps", "--validation_nfe", type=positive_int, default=8)
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=1.0, help="Validation guidance scale.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
+
     # PDD
     parser.add_argument(
         "--enable_preprocess_training",
@@ -646,7 +653,7 @@ def parse_args():
         help=(
             "Train on the pre-processed (cached) conditioning instead of encoding it on the fly. When set, read the "
             "pre-encoded safetensors via `ImageVideoSafetensorsDataset(--train_data_meta=outputs.json, "
-            "data_root=--train_data_dir)` — the ~62 GB conditioner stays out of training. When unset, load a Qwen3-VL "
+            "data_root=--train_data_dir)` — the conditioner is only needed for prompt validation. When unset, load a Qwen3-VL "
             "conditioner in the run and encode the conditioning on the fly: `fl2va` reads prompts via "
             "`TextDataset(--train_data_meta)`, and `ref2va` reads a request annotation via `load_requests` and also "
             "VAE-encodes each request's reference latents."
@@ -668,15 +675,7 @@ def parse_args():
              "list of `{\"text\": ...}` records (`TextDataset`), and `ref2va` reads a list of requests "
              "(`{\"prompt\": ..., \"references\": [...]}`, or the demo record `load_requests` derives them from).",
     )
-    parser.add_argument(
-        "--val_data_meta",
-        type=str,
-        default=None,
-        help="Optional annotation JSON of the held-out conditioning used by validation, mirroring `--train_data_meta`: "
-             "with `--enable_preprocess_training` the `outputs.json` written by `generate_prompt_cache.py` / "
-             "`generate_ref2va_request_cache.py`; without it the on-the-fly annotation (`fl2va`: `{\"text\": ...}` "
-             "records; `ref2va`: the request list). Validation is skipped when it is left empty.",
-    )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         "--transformer_subfolder",
         type=str,
@@ -714,13 +713,13 @@ def parse_args():
         default=2,
         help="How many intra-block indices `k` one student evaluation is supervised at.",
     )
-    parser.add_argument("--lora_learning_rate", type=float, default=1e-4, help="Learning rate of the low-rank updates.")
     parser.add_argument(
         "--use_ema",
         action="store_true",
         help="Keep an exponential moving average of the trainable set. Validation and `pdd_ema.safetensors` use it.",
     )
     parser.add_argument("--ema_decay", type=float, default=0.99)
+    parser.add_argument("--ema_start_step", type=int, default=0, help="Copy live weights for this many steps before averaging.")
     parser.add_argument("--abnormal_norm_clip_start", type=int, default=1000)
     parser.add_argument("--initial_grad_norm_ratio", type=int, default=5)
     parser.add_argument(
@@ -734,10 +733,24 @@ def parse_args():
         nargs=2, type=int, default=None,
         help="Fix Sample size [height, width] to override `--video_sample_size` with a fixed non-square shape.",
     )
-    parser.add_argument("--validation_nfe", type=int, default=8)
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if not 0 <= args.ema_decay < 1:
+        parser.error("--ema_decay must be in [0, 1).")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
+
+    if args.validation_references:
+        if args.train_mode != "ref2va" or len(args.validation_references) != len(args.validation_prompts or []):
+            parser.error("--validation_references requires ref2va and one group per validation prompt.")
+        if args.validation_guidance_scale > 1:
+            parser.error("Reference validation requires --validation_guidance_scale <= 1.")
+
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_sample_n_frames
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
@@ -887,7 +900,7 @@ def main():
             "must be multiples of 32: the canvas is patched 2x2 into the transformer and its RoPE grid keys off that."
         )
     if min(args.pdd_num_steps, args.pdd_block_size, args.pdd_max_block_size,
-           args.pdd_num_targets, args.validation_nfe) <= 0:
+           args.pdd_num_targets, args.validation_num_inference_steps) <= 0:
         raise ValueError("PDD grid size, block sizes, target count and validation NFE must be positive")
     if args.pdd_num_steps % args.pdd_block_size:
         raise ValueError(
@@ -895,9 +908,9 @@ def main():
             "block starts of the data-free algorithm are the multiples of `L_min` and the last one has to be the end "
             "of the grid."
         )
-    if args.pdd_num_steps % args.validation_nfe:
+    if args.pdd_num_steps % args.validation_num_inference_steps:
         raise ValueError(
-            f"`--validation_nfe` {args.validation_nfe} must divide the grid size {args.pdd_num_steps}: generation "
+            f"`--validation_num_inference_steps` {args.validation_num_inference_steps} must divide the grid size {args.pdd_num_steps}: generation "
             "advances `N / NFE` intervals per evaluation."
         )
     if not args.train_data_meta:
@@ -912,6 +925,7 @@ def main():
     logging_dir = os.path.join(args.output_dir, args.logging_dir)
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -1005,16 +1019,14 @@ def main():
     # `deepspeed.initialize`, which of course doesn't work.
     #
     # For now the following workaround will partially support Deepspeed ZeRO-3, by excluding the
-    # frozen models from being partitioned during `zero.Init` which gets called during
-    # `from_pretrained`. So the two VAEs will not enjoy the parameter sharding across multiple gpus
-    # and only the transformer will get ZeRO sharded. The 62 GB conditioner is loaded only when conditioning is
-    # encoded on the fly (without `--enable_preprocess_training`); the cached route keeps it out of the run entirely.
-    uses_text_encoder = not args.enable_preprocess_training
+    # frozen models from being partitioned during zero.Init.
+    validate_prompts = bool(args.validation_prompts) and (args.validation_steps > 0 or args.validation_before_training)
+    uses_text_encoder = not args.enable_preprocess_training or validate_prompts
     tokenizer = processor = text_encoder = None
     with ContextManagers(deepspeed_zero_init_disabled_context_manager()):
         # The two VAEs stay float32 as released (the encode/decode recipe is float16 autocast over float32
         # weights), so they are loaded without `torch_dtype`; the mixed-precision loader mixin restores the
-        # pinned fp32 modules anyway. PDD validation is the only consumer.
+        # pinned fp32 modules anyway. Online ref2va training also uses the VAEs to encode references.
         vae = AutoencoderKLMiniMaxH3.from_pretrained(
             args.pretrained_model_name_or_path, subfolder="vae", low_cpu_mem_usage=True,
         )
@@ -1122,7 +1134,7 @@ def main():
     if args.scale_lr:
         lr_scale = args.gradient_accumulation_steps * args.train_batch_size * accelerator.num_processes
         args.learning_rate = args.learning_rate * lr_scale
-        args.lora_learning_rate = args.lora_learning_rate * lr_scale
+        args.lora_adapter_learning_rate = args.lora_adapter_learning_rate * lr_scale
 
     # ------------------------------------------------------------------ optimizer
     # Keep both parameter groups in their original checkpoint order.
@@ -1138,7 +1150,7 @@ def main():
     optimizer = create_optimizer(
         [
             {"params": head_params, "lr": args.learning_rate},
-            {"params": lora_params, "lr": args.lora_learning_rate},
+            {"params": lora_params, "lr": args.lora_adapter_learning_rate},
         ],
         args,
     )
@@ -1150,13 +1162,14 @@ def main():
     # old whole-cache random pick.
     if args.enable_preprocess_training:
         train_dataset = ImageVideoSafetensorsDataset(args.train_data_meta, data_root=args.train_data_dir)
+        limit_train_samples(train_dataset, args.max_train_samples)
 
         def collate_fn(examples):
             return reconstruct_cache_entry(examples[0], args.train_mode)
     elif args.train_mode == "ref2va":
         # On-the-fly `ref2va`: read the request annotation with `load_requests` (the same reader the cache generator
         # uses) and encode each request's prompt + reference latents in the conditioning iterator below.
-        train_dataset = _RequestDataset(load_requests(args.train_data_meta))
+        train_dataset = _RequestDataset(list(load_requests(args.train_data_meta))[:args.max_train_samples])
 
         def collate_fn(examples):
             # `--train_batch_size=1`: one request per trajectory reset, so hand over the single record; the Qwen3-VL /
@@ -1164,6 +1177,7 @@ def main():
             return {"prompt": examples[0]["prompt"], "references": list(examples[0]["references"])}
     else:
         train_dataset = TextDataset(args.train_data_meta)
+        limit_train_samples(train_dataset, args.max_train_samples)
 
         def collate_fn(examples):
             # `--train_batch_size=1`: one conditioning entry per trajectory reset, so hand over the single record; the
@@ -1177,10 +1191,6 @@ def main():
         drop_last=True,
     )
     train_dataloader = DataLoader(train_dataset, batch_sampler=batch_sampler, collate_fn=collate_fn)
-
-    # The held-out validation conditioning mirrors the training route (a cache *or* on-the-fly prompts) instead of
-    # forcing a pre-processed cache, so it is built further down — once the conditioner is sharded / on-device — right
-    # before the trajectory setup. Validation is skipped when `--val_data_meta` is empty.
 
     # Scheduler and math around the number of training steps. One epoch is one pass through the conditioning set
     # (batch size is 1). `--max_train_steps` overrides `--num_train_epochs`, matching `scripts/minimax_h3/train_lora.py`.
@@ -1204,8 +1214,7 @@ def main():
     set_seed(args.seed, device_specific=True)
 
     # Shard the frozen text encoder *after* prepare (mirrors `train_lora.py`): the Qwen3-VL conditioner (~62 GB) is
-    # wrapped per decoder layer so the per-step unshard footprint stays small, and a post-prepare shard keeps it out of
-    # the trainable FSDP unit. Only the on-the-fly text route loads it (`uses_text_encoder`).
+    # wrapped per decoder layer to keep it out of the trainable FSDP unit.
     sharded_text_encoder = uses_text_encoder and (fsdp_stage != 0 or zero_stage != 0)
     if sharded_text_encoder:
         from videox_fun.dist import shard_model
@@ -1321,33 +1330,6 @@ def main():
             "audio_condition_latents": audio_condition_latents,
         }
 
-    # Validation conditioning, built now that the conditioner is sharded / on-device so it can mirror the training
-    # route: with `--enable_preprocess_training` a `generate_*_cache.py` cache (`outputs.json` + safetensors); without
-    # it, the on-the-fly annotation encoded here (`fl2va` prompts via `TextDataset`, `ref2va` requests via
-    # `encode_request_on_the_fly`). Every rank builds the full list (exactly like the cache route); `log_validation`
-    # shards it at render time.
-    val_cache = []
-    if args.val_data_meta and args.validation_steps > 0:
-        if args.enable_preprocess_training:
-            val_dataset = ImageVideoSafetensorsDataset(args.val_data_meta, data_root=args.train_data_dir)
-            val_cache = [reconstruct_cache_entry(val_dataset[i], args.train_mode) for i in range(len(val_dataset))]
-        elif args.train_mode == "ref2va":
-            val_dataset = _RequestDataset(load_requests(args.val_data_meta))
-            val_cache = [encode_request_on_the_fly(val_dataset[i]) for i in range(len(val_dataset))]
-        else:
-            val_dataset = TextDataset(args.val_data_meta)
-            if args.low_vram and not sharded_text_encoder:
-                text_encoder.to(device)
-            with torch.no_grad():
-                for i in range(len(val_dataset)):
-                    prompt_embeds, text_token_tags = encode_prompt(
-                        text_encoder, tokenizer, processor, val_dataset[i]["text"], device=device, dtype=weight_dtype,
-                    )
-                    val_cache.append({"prompt_embeds": prompt_embeds, "text_token_tags": text_token_tags})
-            if args.low_vram and not sharded_text_encoder:
-                text_encoder.to("cpu")
-                torch.cuda.empty_cache()
-
     # The conditioning iterator turns the (accelerate-sharded, cycling) dataloader into the normalized entries the
     # trajectories pull on `reset()`. The pre-processed route already yields `{prompt_embeds, text_token_tags}` (plus
     # the ref2va reference tensors); the on-the-fly route encodes each entry here in the main process — `fl2va` prompts
@@ -1356,7 +1338,7 @@ def main():
     def conditioning_iterator():
         while True:
             for batch in train_dataloader:
-                if not uses_text_encoder:
+                if args.enable_preprocess_training:
                     yield batch
                 elif args.train_mode == "ref2va":
                     yield encode_request_on_the_fly(batch)
@@ -1472,6 +1454,14 @@ def main():
     train_audio_loss = 0.0
     step_started = time.time()
 
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, audio_vae, text_encoder, tokenizer, processor, transformer,
+                scheduler, audio_scheduler, args, accelerator, global_step,
+            )
+        accelerator.wait_for_everyone()
+
     while global_step < args.max_train_steps:
         with accelerator.accumulate(transformer):
             if trajectory.index is None or trajectory.index >= args.pdd_num_steps:
@@ -1568,7 +1558,7 @@ def main():
         # Checks if the accelerator has performed an optimization step behind the scenes
         if accelerator.sync_gradients:
             if ema is not None:
-                ema.step(trainable_params)
+                update_ema(ema, trainable_params, global_step, args.ema_start_step, args.ema_decay)
             progress_bar.update(1)
             global_step += 1
             accelerator.log(
@@ -1592,12 +1582,12 @@ def main():
                 with progress_bar.paused():
                     save_training_state(global_step)
 
-            if val_cache and args.validation_steps > 0 and global_step % args.validation_steps == 0:
+            if args.validation_steps > 0 and args.validation_prompts and global_step % args.validation_steps == 0:
                 with progress_bar.paused(), use_ema_weights(ema, trainable_params):
                     accelerator.wait_for_everyone()
                     log_validation(
-                        vae, audio_vae, transformer, scheduler, audio_scheduler, args, accelerator,
-                        val_cache, global_step,
+                        vae, audio_vae, text_encoder, tokenizer, processor, transformer,
+                        scheduler, audio_scheduler, args, accelerator, global_step,
                     )
                     accelerator.wait_for_everyone()
                     step_started = time.time()

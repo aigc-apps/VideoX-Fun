@@ -73,6 +73,13 @@ def sample_trigflow_timesteps(batch_size, device, P_mean=0.0, P_std=1.6):
     return timesteps
 
 
+def get_validation_scheduler(scheduler, flow_shift):
+    """Use a fixed shift only when requested, without modifying the training scheduler."""
+    if flow_shift is None:
+        return scheduler
+    return type(scheduler).from_config(scheduler.config, shift=flow_shift, use_dynamic_shifting=False)
+
+
 def generate_timestep_with_lognorm(low, high, shape, device="cpu", generator=None):
     """Sample int32 timesteps in [low, high) from a logit-normal distribution."""
     u = torch.normal(mean=0.0, std=1.0, size=shape, device=device, generator=generator)
@@ -105,6 +112,57 @@ def randomize_denoising_step_indices(
         dist.broadcast(result, src=0)
         result = result.cpu()
     return result
+
+
+def add_flow_noise(x0, noise, timesteps, noise_scheduler, *, use_trigflow=False):
+    """Add noise along the rectified flow or TrigFlow path."""
+    if x0.ndim not in (4, 5):
+        raise ValueError(f"Expected 4D or 5D input, got {x0.ndim}D tensor.")
+
+    shape = (-1,) + (1,) * (x0.ndim - 1)
+    if use_trigflow:
+        t = timesteps.reshape(shape)
+        return torch.cos(t) * x0 + torch.sin(t) * noise
+
+    # Look up the whole batch on device, without synchronizing once per sample.
+    steps = noise_scheduler.timesteps.to(x0.device)
+    indices = (steps - timesteps.to(x0.device).reshape(-1, 1)).abs().argmin(dim=1)
+    sigma = noise_scheduler.sigmas.to(x0)[indices].view(shape)
+    return (1.0 - sigma) * x0 + sigma * noise
+
+
+def convert_flow_pred_to_x0(
+    scheduler, flow_pred, xt, timestep, *, generated_mask=None, inpaint_latents=None,
+):
+    """Recover clean image or video latents from a flow prediction."""
+    if xt.ndim not in (4, 5):
+        raise ValueError(f"Expected 4D or 5D input, got {xt.ndim}D tensor.")
+
+    # Match the nearest scheduler step in double precision, as in the DMD trainers.
+    timesteps = scheduler.timesteps.to(device=flow_pred.device, dtype=torch.float64)
+    sigmas = scheduler.sigmas.to(device=flow_pred.device, dtype=torch.float64)
+    timestep = timestep.to(device=flow_pred.device, dtype=torch.float64).reshape(-1, 1)
+    indices = (timesteps - timestep).abs().argmin(dim=1)
+    sigma = sigmas[indices].view(-1, *([1] * (xt.ndim - 1)))
+
+    x0_pred = (xt.double() - sigma * flow_pred.double()).to(flow_pred.dtype)
+    if generated_mask is not None:
+        # TI2V keeps the observed region fixed throughout the rollout.
+        x0_pred = torch.where(generated_mask, x0_pred, inpaint_latents.to(x0_pred.dtype))
+    return x0_pred
+
+
+def get_critic_prediction_and_target(
+    flow_pred, clean_latents, noise, *, loss_type, scheduler, noisy_latents, timestep,
+):
+    """Choose the fake score regression target without backpropagating through the generator."""
+    clean_latents = clean_latents.detach()
+    if loss_type == "flow":
+        return flow_pred, noise - clean_latents
+    if loss_type == "x0":
+        x0_pred = convert_flow_pred_to_x0(scheduler, flow_pred, noisy_latents.detach(), timestep)
+        return x0_pred, clean_latents
+    raise ValueError(f"Unknown critic loss type: {loss_type}")
 
 
 def stochastic_sampling_timesteps(

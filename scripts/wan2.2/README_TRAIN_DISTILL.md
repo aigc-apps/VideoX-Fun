@@ -359,6 +359,7 @@ Wan2.2 adopts an innovative dual-Transformer architecture:
 | `--checkpointing_steps` | Save checkpoint every N steps | 50 |
 | `--learning_rate` | Initial learning rate (generator) | 2e-06 |
 | `--learning_rate_critic` | Initial learning rate (critic) | 2e-06 |
+| `--critic_loss_type` | Use `flow` for flow matching MSE or `x0` for clean sample MSE. Switching to DFD keeps the selected loss. For the previous flow-to-x0 schedule, save the full training state at the transition and resume with `--critic_loss_type x0`. | `flow` |
 | `--lr_scheduler` | Learning rate scheduler | `constant_with_warmup` |
 | `--lr_warmup_steps` | Learning rate warmup steps | 100 |
 | `--seed` | Random seed | 42 |

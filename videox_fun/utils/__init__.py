@@ -34,7 +34,7 @@ from .fp8_optimization import (autocast_model_forward,
                                convert_model_weight_to_float8,
                                convert_weight_dtype_wrapper,
                                replace_parameters_by_name)
-from .fsdp_ema import FSDPEMA, LORAFSDPEMA
+from .fsdp_ema import FSDPEMA, LORAFSDPEMA, ema_scope, update_ema
 from .fsdp_utils import checkpoint_fsdp_forward
 from .gpu_memory_mode import (GPU_MEMORY_MODES, QUANT_MODES,
                               apply_gpu_memory_mode, register_quant_mode,
@@ -63,9 +63,10 @@ from .perf_metrics import install as install_perf_metrics
 from .perf_metrics import install_training as install_perf_training
 from .perf_metrics import instrument_pipeline
 from .sampling import (DiscreteSampling, RectifiedFlow_TrigFlowWrapper,
-                       generate_timestep_with_lognorm,
-                       randomize_denoising_step_indices, retrieve_timesteps,
-                       sample_trigflow_timesteps, sde_step_with_logprob,
+                       add_flow_noise, convert_flow_pred_to_x0, generate_timestep_with_lognorm,
+                       get_critic_prediction_and_target, get_validation_scheduler,
+                       randomize_denoising_step_indices,
+                       retrieve_timesteps, sample_trigflow_timesteps, sde_step_with_logprob,
                        stochastic_sampling_step, stochastic_sampling_timesteps)
 from .tqdm_bar import PauseAwareTqdm
 from .training_utils import (add_training_precision_args,
@@ -73,8 +74,11 @@ from .training_utils import (add_training_precision_args,
                              build_trainable_optimizer_groups, clip_gradients,
                              configure_gradient_checkpointing_save_on_cpu,
                              configure_training_precision, create_optimizer,
-                             initialize_training_seed, linear_decay,
+                             finite_float, get_process_group_handlers,
+                             initialize_training_seed,
+                             linear_decay,
                              move_adamw_moments, parse_trainable_module_learning_rates,
+                             positive_float, positive_int,
                              preserve_validation_rng)
 from .utils import (SegmentVideoSaver, StreamVideoSaver, calculate_dimensions,
                     filter_kwargs, get_autocast_dtype, get_image,

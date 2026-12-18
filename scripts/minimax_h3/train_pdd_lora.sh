@@ -1,9 +1,9 @@
 # fl2va off a pre-encoded prompt cache (README_TRAIN_PDD_LORA.md §3.2, `--enable_preprocess_training`).
 # For ref2va — direct load (Route A) or request cache (Route B) — see §3.2.1 and generate_ref2va_request_cache.sh.
+# Optional validation loads Qwen3-VL. Append --validation_prompts "A fox crosses a meadow." when launching.
 export MODEL_NAME="models/Diffusion_Transformer/MiniMax-H3"
 export DATA_DIR=""
 export PROMPT_CACHE_META="datasets/minimax_h3_pdd_prompt_cache/outputs.json"
-export VAL_PROMPT_CACHE_META="datasets/minimax_h3_pdd_prompt_cache/outputs.json"
 NCCL_DEBUG=INFO
 
 accelerate launch --mixed_precision="no" --use_fsdp \
@@ -15,14 +15,13 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --enable_preprocess_training \
   --train_data_dir=$DATA_DIR \
   --train_data_meta=$PROMPT_CACHE_META \
-  --val_data_meta=$VAL_PROMPT_CACHE_META \
   --video_sample_n_frames=124 \
   --fix_sample_size 768 1344 \
   --train_batch_size=1 \
   --max_train_steps=3000 \
   --checkpointing_steps=200 \
   --learning_rate=1e-5 \
-  --lora_learning_rate=1e-4 \
+  --lora_adapter_learning_rate=1e-4 \
   --seed=43 \
   --output_dir="output_dir_minimax_h3_pdd_lora" \
   --gradient_checkpointing \
@@ -37,4 +36,4 @@ accelerate launch --mixed_precision="no" --use_fsdp \
   --train_mode="fl2va" \
   --pdd_num_steps=32 \
   --pdd_block_size=4 \
-  --validation_steps=200
+  --validation_steps=200 "$@"

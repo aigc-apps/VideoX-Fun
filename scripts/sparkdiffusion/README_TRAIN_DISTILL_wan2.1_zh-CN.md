@@ -302,6 +302,7 @@ bash scripts/sparkdiffusion/train_distill_wan2.1.sh
 | `--div_rf_boundary` | phase-0 右边界 `rf_b`（官方 `backward_timesteps[0]`） | `0.933781` |
 | `--div_teacher_guidance` | 多样性 teacher rollout 的 CFG 尺度（独立于 `--real_guidance_scale`） | `5.0` |
 | `--learning_rate` / `--learning_rate_critic` | 生成器 / critic 学习率 | `2e-06` / `2e-06` |
+| `--critic_loss_type` | Critic 损失，`flow` 使用流匹配均方误差，`x0` 使用去噪样本均方误差 | `flow` |
 | `--checkpointing_steps` | 每 N 步保存 checkpoint | `200` |
 | `--max_grad_norm` | 梯度裁剪阈值 | `0.05` |
 | `--resume_from_checkpoint` | 续训路径或 `"latest"` | `latest` |

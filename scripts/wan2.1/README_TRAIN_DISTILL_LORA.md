@@ -264,6 +264,7 @@ In addition to distillation training, LoRA training adds the following specific 
 | `--checkpointing_steps` | Save checkpoint every N steps | 50 |
 | `--learning_rate` | Initial learning rate (generator) | 1e-05 |
 | `--learning_rate_critic` | Initial learning rate (discriminator) | 1e-05 |
+| `--critic_loss_type` | Critic loss. Use `flow` for flow matching MSE or `x0` for clean sample MSE. | `flow` |
 | `--seed` | Random seed | 42 |
 | `--output_dir` | Output directory | `output_dir_wan2.1_distill_lora` |
 | `--gradient_checkpointing` | Activation recomputation | - |

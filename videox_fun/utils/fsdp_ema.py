@@ -5,7 +5,40 @@ from contextlib import contextmanager
 
 import torch
 
-__all__ = ["FSDPEMA", "LORAFSDPEMA"]
+__all__ = ["FSDPEMA", "LORAFSDPEMA", "ema_scope", "update_ema"]
+
+
+@contextmanager
+def ema_scope(ema, parameters=None):
+    """Temporarily validate with averaged weights, keeping training weights intact."""
+    if ema is None:
+        yield
+    elif isinstance(ema, LORAFSDPEMA):
+        with ema.average_parameters():
+            yield
+    else:
+        parameters = list(parameters)
+        ema.store(parameters)
+        try:
+            ema.copy_to(parameters)
+            yield
+        finally:
+            ema.restore(parameters)
+
+
+@torch.no_grad()
+def update_ema(ema, parameters, global_step, start_step=0, decay=None):
+    """Copy the live weights during warmup. Average only after the requested optimizer step."""
+    if decay is not None:
+        ema.decay = decay
+    if global_step < start_step:
+        if hasattr(ema, "reinit_from"):
+            ema.reinit_from(parameters)
+        else:
+            for shadow, param in zip(ema.shadow_params, parameters, strict=True):
+                shadow.copy_(param.detach())
+        return
+    ema.step(parameters)
 
 
 class FSDPEMA:
@@ -257,11 +290,23 @@ class LORAFSDPEMA:
     instead of a full per-rank copy of every parameter.
     """
 
+    @classmethod
+    def from_model(cls, model, decay, *, zero_stage):
+        """Track trainable adapter parameters after Accelerate has wrapped the model."""
+        if zero_stage == 3:
+            raise NotImplementedError("LoRA EMA requires unpartitioned parameters or FSDP with original parameters.")
+        params = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
+        if any(getattr(p, "_is_flat_param", False) for _, p in params):
+            raise ValueError("LoRA EMA requires FSDP use_orig_params=True.")
+        return cls(params, decay)
+
     def __init__(self, named_parameters, decay):
         self.decay = float(decay)
+        self.named_parameters = list(named_parameters)
+        self.reset_after_resume = False
         self.shadow = {
             name: param.detach().to(torch.float32).clone()
-            for name, param in named_parameters
+            for name, param in self.named_parameters
         }
         if not self.shadow:
             raise ValueError("LORAFSDPEMA was handed no parameters.")
@@ -312,10 +357,12 @@ class LORAFSDPEMA:
             self.shadow[name].copy_(param.detach())
 
     @contextmanager
-    def average_parameters(self, named_parameters, *, partition=None):
+    def average_parameters(self, named_parameters=None, *, partition=None):
         """Temporarily expose the EMA shards for export and always restore live weights."""
         if partition is not None:
             partition()
+        if named_parameters is None:
+            named_parameters = self.named_parameters
         self.store(named_parameters)
         try:
             self.copy_to(named_parameters)

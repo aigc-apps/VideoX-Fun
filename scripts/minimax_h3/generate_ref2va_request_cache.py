@@ -5,7 +5,8 @@ besides the Qwen3-VL `prompt_embeds` / `text_token_tags` it also needs the VAE-e
 `Ref2VATrajectory.reset` lays in front of the generated rows. This cache is the *optional* pre-encode route
 (README_TRAIN_PDD_LORA.md §3.2.1 Route B): `train_pdd_lora.py --train_mode=ref2va` can instead encode those
 latents on the fly from a request annotation (Route A, launched without `--enable_preprocess_training`), but
-pre-encoding once keeps the ~62 GB conditioner and both VAEs out of long or repeated training runs.
+pre-encoding avoids repeated text and reference encoding during training. Prompt validation still uses
+Qwen3-VL and both VAEs.
 
 Follows the same preprocessing convention as `generate_prompt_cache.py` (mirrored on
 `scripts/wan2.1_self_forcing/generate_ode_pairs.py`): `accelerate launch`, interleaved rank

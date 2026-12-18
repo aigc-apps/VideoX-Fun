@@ -65,7 +65,10 @@ from videox_fun.models import (AutoencoderKLCogVideoX,
 from videox_fun.pipeline.pipeline_cogvideox_fun_inpaint import (
     CogVideoXFunInpaintPipeline, get_3d_rotary_pos_embed,
     get_resize_crop_region_for_grid)
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (get_process_group_handlers,
+                              finite_float, positive_int,
+                              preserve_validation_rng,
+                              add_training_precision_args,
                               defer_checkpoint_cleanup,
                               PauseAwareTqdm,
                               configure_gradient_checkpointing_save_on_cpu,
@@ -140,8 +143,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network,
                 with torch.autocast("cuda", dtype=weight_dtype):
                     temporal_compression_ratio = vae.config.temporal_compression_ratio
                     video_length = 1
-                    if args.video_length != 1:
-                        video_length += int((args.video_length - 1) // temporal_compression_ratio * temporal_compression_ratio)
+                    if args.validation_n_frames != 1:
+                        video_length += int((args.validation_n_frames - 1) // temporal_compression_ratio * temporal_compression_ratio)
                     sample_size = [args.validation_sample_height, args.validation_sample_width]
                     input_video, input_video_mask, _ = get_image_to_video_latent(
                         None, None, video_length=video_length, sample_size=sample_size
@@ -158,7 +161,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network,
                         negative_prompt = "The video is not of a high quality, it has a low resolution. Watermark present in each frame. The background is solid. Strange body and strange trajectory. Distortion. ",
                         height = args.validation_sample_height,
                         width = args.validation_sample_width,
-                        guidance_scale = 7,
+                        num_inference_steps = args.validation_num_inference_steps,
+                        guidance_scale = args.validation_guidance_scale,
                         generator = generator,
                         video = input_video,
                         mask_video = input_video_mask,
@@ -469,6 +473,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -536,12 +541,6 @@ def parse_args():
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
     parser.add_argument(
-        "--prediction_type",
-        type=str,
-        default=None,
-        help="The prediction_type that shall be used for training. Choose between 'epsilon' or 'v_prediction' or leave `None`. If left to `None` the default prediction type of the scheduler: `noise_scheduler.config.prediciton_type` is chosen.",
-    )
-    parser.add_argument(
         "--logging_dir",
         type=str,
         default="logs",
@@ -607,6 +606,10 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_num_inference_steps", type=positive_int, default=50, help="Denoising steps.")
+    parser.add_argument("--validation_guidance_scale", type=finite_float, default=7.0, help="Validation guidance scale.")
     parser.add_argument(
         "--tracker_project_name",
         type=str,
@@ -661,6 +664,7 @@ def parse_args():
         default="normal",
         help="The path to the training prompt file.",
     )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         '--train_sample_height', 
         type=int,
@@ -768,6 +772,13 @@ def parse_args():
 
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if args.use_ema:
+        import warnings
+        warnings.warn("--use_ema has no effect in this trainer.", stacklevel=2)
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_length
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
@@ -804,6 +815,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -815,7 +827,9 @@ def main():
     # Sanity check for validation
     do_validation = (args.validation_prompt_path is not None or args.validation_prompts is not None)
     if do_validation:
-        if not (os.path.exists(args.validation_prompt_path) or args.validation_prompt_path.endswith(".txt")):
+        if args.validation_prompt_path is not None and (
+            not os.path.isfile(args.validation_prompt_path) or not args.validation_prompt_path.endswith(".txt")
+        ):
             raise ValueError("The `--validation_prompt_path` must be a txt file containing prompts.")
         if args.validation_batch_size < accelerator.num_processes or args.validation_batch_size % accelerator.num_processes != 0:
             raise ValueError("The `--validation_batch_size` must be divisible by the number of processes.")
@@ -986,7 +1000,7 @@ def main():
     loss_fn = getattr(reward_fn, args.reward_fn)(device=accelerator.device, dtype=weight_dtype, **reward_fn_kwargs)
     
     # Get RL training prompts
-    prompt_list = load_prompts(args.prompt_path)
+    prompt_list = load_prompts(args.prompt_path, end_idx=args.max_train_samples)
 
     # Scheduler and math around the number of training steps.
     overrode_max_train_steps = False
@@ -1082,6 +1096,46 @@ def main():
         disable=not accelerator.is_local_main_process,
     )
     
+    def run_validation():
+        with progress_bar.paused():
+            if args.validation_prompts is None and args.validation_prompt_path.endswith(".txt"):
+                validation_prompts = []
+                with open(args.validation_prompt_path, "r") as f:
+                    for line in f:
+                        validation_prompts.append(line.strip())
+                # Do not select randomly to ensure that `args.validation_prompts` is the same for each process.
+                args.validation_prompts = validation_prompts[:args.validation_batch_size]
+
+            validation_prompts_idx = [(i, p) for i, p in enumerate(args.validation_prompts)]
+
+            if hasattr(vae, "enable_cache_in_vae"):
+                vae.enable_cache_in_vae()
+            accelerator.wait_for_everyone()
+            with accelerator.split_between_processes(validation_prompts_idx) as splitted_prompts_idx:
+                validation_loss, validation_reward = log_validation(
+                    vae,
+                    text_encoder,
+                    tokenizer,
+                    transformer3d,
+                    network,
+                    loss_fn,
+                    args,
+                    accelerator,
+                    weight_dtype,
+                    global_step,
+                    splitted_prompts_idx
+                )
+                avg_validation_loss = accelerator.gather(validation_loss).mean()
+                avg_validation_reward = accelerator.gather(validation_reward).mean()
+                if accelerator.is_main_process:
+                    accelerator.log({"validation_loss": avg_validation_loss, "validation_reward": avg_validation_reward}, step=global_step)
+            accelerator.wait_for_everyone()
+
+    if args.validation_before_training and global_step == 0 and do_validation:
+        with preserve_validation_rng(accelerator.device):
+            run_validation()
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         train_loss = 0.0
         train_reward = 0.0
@@ -1322,40 +1376,8 @@ def main():
                                     torch.cuda.ipc_collect()
 
                         # Validation (distributed)
-                        if do_validation and (global_step % args.validation_steps) == 0:
-                            with progress_bar.paused():
-                                if args.validation_prompts is None and args.validation_prompt_path.endswith(".txt"):
-                                    validation_prompts = []
-                                    with open(args.validation_prompt_path, "r") as f:
-                                        for line in f:
-                                            validation_prompts.append(line.strip())
-                                    # Do not select randomly to ensure that `args.validation_prompts` is the same for each process.
-                                    args.validation_prompts = validation_prompts[:args.validation_batch_size]
-
-                                validation_prompts_idx = [(i, p) for i, p in enumerate(args.validation_prompts)]
-
-                                if hasattr(vae, "enable_cache_in_vae"):
-                                    vae.enable_cache_in_vae()
-                                accelerator.wait_for_everyone()
-                                with accelerator.split_between_processes(validation_prompts_idx) as splitted_prompts_idx:
-                                    validation_loss, validation_reward = log_validation(
-                                        vae,
-                                        text_encoder,
-                                        tokenizer,
-                                        transformer3d,
-                                        network,
-                                        loss_fn,
-                                        args,
-                                        accelerator,
-                                        weight_dtype,
-                                        global_step,
-                                        splitted_prompts_idx
-                                    )
-                                    avg_validation_loss = accelerator.gather(validation_loss).mean()
-                                    avg_validation_reward = accelerator.gather(validation_reward).mean()
-                                    if accelerator.is_main_process:
-                                        accelerator.log({"validation_loss": avg_validation_loss, "validation_reward": avg_validation_reward}, step=global_step)
-                                accelerator.wait_for_everyone()
+                        if args.validation_steps > 0 and do_validation and (global_step % args.validation_steps) == 0:
+                            run_validation()
                     
                     logs = {"step_loss": loss.detach().item(), "step_reward": reward.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
                     progress_bar.set_postfix(**logs)

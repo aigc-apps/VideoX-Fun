@@ -301,7 +301,6 @@ Wan2.2 adopts an innovative dual-Transformer architecture:
 | `--use_8bit_adam` | Use 8-bit Adam optimizer to save memory | - |
 | `--use_came` | Use CAME optimizer | - |
 | `--multi_stream` | Use CUDA multi-stream for performance | - |
-| `--snr_loss` | Use SNR loss function | - |
 | `--weighting_scheme` | Timestep weighting scheme: `sigma_sqrt`, `logit_normal`, `mode`, `cosmap`, `none` | `none` |
 | `--motion_sub_loss` | Enable motion sub-loss for better temporal consistency | - |
 | `--motion_sub_loss_ratio` | Motion sub-loss ratio | 0.25 |

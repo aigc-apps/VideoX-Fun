@@ -253,6 +253,7 @@ python scripts/taomate_h3/train_distill_lora.py --help
 |------|------|------|
 | `--learning_rate` | `1e-5` | 生成器 LoRA 学习率。 |
 | `--learning_rate_critic` | `2e-6` | 伪分数评论家 LoRA 学习率。 |
+| `--critic_loss_type` | `flow` | Critic 损失，`flow` 使用流匹配均方误差，`x0` 使用去噪样本均方误差 |
 | `--rank` / `--network_alpha` | `128` / `128` | 两套 adapter 的 LoRA 秩 / alpha；官方 adapter 为 128 / 128（缩放 1.0）。 |
 | `--target_name` | `attn.to_q,attn.to_k,attn.to_v,attn.to_out.0,ff.net.0.proj,ff.net.2` | LoRA 挂载的模块名子串（官方 adapter 的清单）。 |
 | `--use_ema` / `--ema_decay` | 关 / `0.99` | 保留生成器 LoRA 的 EMA；启动器已启用。官方发布的是 step-3000 EMA adapter。 |

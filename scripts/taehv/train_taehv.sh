@@ -14,7 +14,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv.py \
   --train_data_dir="$DATASET_NAME" \
   --train_data_meta="$DATASET_META_NAME" \
   --fix_sample_size 720 1280 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --video_sample_n_frames=25 \
   --validation_n_frames=49 \
   --train_batch_size=1 \

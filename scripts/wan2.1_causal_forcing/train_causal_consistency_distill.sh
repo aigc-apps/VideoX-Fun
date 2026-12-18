@@ -55,6 +55,6 @@ accelerate launch --mixed_precision="bf16" --use_fsdp \
   --shift=5.0 \
   --discrete_cd_N=48 \
   --guidance_scale=3.0 \
-  --ema_weight=0.99 \
+  --ema_decay=0.99 \
   --ema_start_step=200 \
   --trainable_modules "."

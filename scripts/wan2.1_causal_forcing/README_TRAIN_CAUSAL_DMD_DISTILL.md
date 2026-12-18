@@ -225,6 +225,7 @@ bash scripts/wan2.1_causal_forcing/train_causal_dmd.sh
 | `--checkpointing_steps` | Save checkpoint every N steps | 200 |
 | `--learning_rate` | Generator learning rate | 2e-06 |
 | `--learning_rate_critic` | Critic learning rate | 4.0e-07 |
+| `--critic_loss_type` | Critic loss. Use `flow` for flow matching MSE or `x0` for clean sample MSE. | `flow` |
 | `--lr_scheduler` | LR scheduler type | `constant_with_warmup` |
 | `--lr_warmup_steps` | LR warmup steps | 100 |
 | `--output_dir` | Output directory | `output_dir_wan2.1_causal_forcing_dmd` |

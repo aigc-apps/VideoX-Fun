@@ -302,6 +302,7 @@ Two opt-in switches replace parts of the plain-DMD baseline above; **neither is 
 | `--div_rf_boundary` | Phase-0 right boundary `rf_b` (official `backward_timesteps[0]`) | `0.933781` |
 | `--div_teacher_guidance` | CFG scale of the diversity teacher rollout (independent of `--real_guidance_scale`) | `5.0` |
 | `--learning_rate` / `--learning_rate_critic` | Generator / critic learning rate | `2e-06` / `2e-06` |
+| `--critic_loss_type` | Critic loss. Use `flow` for flow matching MSE or `x0` for clean sample MSE. | `flow` |
 | `--checkpointing_steps` | Save checkpoint every N steps | `200` |
 | `--max_grad_norm` | Gradient clipping threshold | `0.05` |
 | `--resume_from_checkpoint` | Resume path or `"latest"` | `latest` |

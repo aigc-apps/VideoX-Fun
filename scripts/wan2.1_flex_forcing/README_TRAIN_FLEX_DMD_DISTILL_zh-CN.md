@@ -240,6 +240,7 @@ launcher 钉死的是：81 个像素帧 = **21 个 latent 帧**（一段 5 秒�
 | `--checkpointing_steps` | 每 N 步保存一次 checkpoint | 200 |
 | `--learning_rate` | 生成器学习率 | `2.0e-06` |
 | `--learning_rate_critic` | critic 学习率 | `4.0e-07` |
+| `--critic_loss_type` | Critic 损失，`flow` 使用流匹配均方误差，`x0` 使用去噪样本均方误差 | `flow` |
 | `--lr_scheduler` | 学习率调度器类型 | `constant_with_warmup` |
 | `--lr_warmup_steps` | 学习率预热步数 | 100 |
 | `--real_guidance_scale` | 真实分数（14B 教师）的 CFG scale | 4.5 |

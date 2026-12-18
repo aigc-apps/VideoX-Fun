@@ -53,7 +53,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageEditDataset, ImageVideoDataset,
                              RandomSampler, get_sample_transform,
@@ -72,7 +73,8 @@ from videox_fun.pipeline.pipeline_minimax_h3 import (
     ref2va_condition_rows)
 from videox_fun.pipeline.pipeline_minimax_h3_image import \
     build_image_packed_sequence
-from videox_fun.utils import (FSDPEMA, MiniMaxH3Scheduler, PauseAwareTqdm,
+from videox_fun.utils import (positive_float, positive_int, update_ema,
+                              FSDPEMA, MiniMaxH3Scheduler, PauseAwareTqdm,
                               defer_checkpoint_cleanup,
                               compute_flow_matching_loss,
                               add_training_precision_args,
@@ -214,38 +216,38 @@ def parse_args():
         default=None,
         help="A csv/json containing the training data. Under --train_mode=edit each entry also carries a `source_file_path`.",
     )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
-        "--output_head_type", choices=("single",), default="single",
-        help="Training uses the shared single output projection; PDD heads are inference-only.",
+        "--validation_prompts",
+        type=str,
+        default=None,
+        nargs="+",
+        help=("A set of prompts evaluated every `--validation_steps` / `--validation_epochs` and logged to `--report_to`."),
     )
     parser.add_argument(
-        "--validation_num_inference_steps", type=int, default=None,
+        "--validation_before_training", action="store_true",
+        help="Generate validation samples at step 0 before a new run, for comparison with later checkpoints.",
+    )
+    parser.add_argument(
+        "--validation_image_paths",
+        type=str,
+        default=None,
+        nargs="+",
+        help=("Reference images for the validation samples of an `--train_mode=edit` run, one per prompt."),
+    )
+    parser.add_argument(
+        "--validation_num_inference_steps", type=positive_int, default=None,
         help="Validation forwards (default 40).",
     )
     parser.add_argument(
-        "--validation_flow_shift", type=float, default=None,
+        "--validation_flow_shift", type=positive_float, default=None,
         help="Single-head validation sigma shift (default 12).",
-    )
-    parser.add_argument(
-        "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
-    )
-    parser.add_argument(
-        "--enable_bucket", action="store_true", help="Whether enable bucket sample in datasets."
-    )
-    parser.add_argument(
-        "--random_hw_adapt", action="store_true", help="Whether enable random adapt height and width in datasets."
     )
     parser.add_argument(
         "--output_dir",
         type=str,
         default="output_dir_minimax_h3_image",
         help="The output directory where the model predictions and checkpoints will be written.",
-    )
-    parser.add_argument(
-        "--cache_dir",
-        type=str,
-        default=None,
-        help="The directory where the downloaded models and datasets will be stored.",
     )
     parser.add_argument("--seed", type=int, default=None, help="A seed for reproducible training.")
     parser.add_argument(
@@ -268,7 +270,7 @@ def parse_args():
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
     parser.add_argument(
-        "--distributed_timeout", type=int, default=7200,
+        "--distributed_timeout", type=positive_int, default=7200,
         help="Distributed collective timeout in seconds; increase for slow checkpoint storage (default: 7200).",
     )
     parser.add_argument(
@@ -320,6 +322,8 @@ def parse_args():
         ),
     )
     parser.add_argument("--use_ema", action="store_true", help="Whether to use EMA model.")
+    parser.add_argument("--ema_decay", type=float, default=None, help="EMA decay. Omit to keep the default for this trainer.")
+    parser.add_argument("--ema_start_step", type=int, default=0, help="Copy live weights for this many steps before averaging.")
     parser.add_argument(
         "--dataloader_num_workers",
         type=int,
@@ -334,15 +338,159 @@ def parse_args():
     parser.add_argument("--adam_epsilon", type=float, default=1e-08, help="Epsilon value for the Adam optimizer")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
     parser.add_argument(
-        '--trainable_modules', 
-        nargs='+', 
+        "--logging_dir",
+        type=str,
+        default="logs",
+        help=(
+            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
+            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
+        ),
+    )
+    parser.add_argument(
+        "--report_model_info", action="store_true", help="Whether or not to report more info about model (such as norm, grad)."
+    )
+    parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        default=None,
+        choices=["no", "fp16", "bf16"],
+        help=(
+            "Whether to use mixed precision. Choose between fp16 and bf16 (bfloat16). Bf16 requires PyTorch >="
+            " 1.10 and an Nvidia Ampere GPU. Default to the value of accelerate config of the current system or the"
+            " flag passed with the `accelerate.launch` command. Use this argument to override the accelerate config."
+        ),
+    )
+    parser.add_argument(
+        "--report_to",
+        type=str,
+        default="tensorboard",
+        help=(
+            'The integration to report the results and logs to. Supported platforms are `"tensorboard"`'
+            ' (default), `"wandb"` and `"comet_ml"`. Use `"all"` to report to all integrations.'
+        ),
+    )
+    parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
+    parser.add_argument(
+        "--checkpointing_steps",
+        type=int,
+        default=500,
+        help=(
+            "Save a checkpoint of the training state every X updates. These checkpoints are only suitable for resuming"
+            " training using `--resume_from_checkpoint`."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoints_total_limit",
+        type=int,
+        default=None,
+        help=("Max number of checkpoints to store."),
+    )
+    parser.add_argument(
+        "--resume_from_checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Whether training should be resumed from a previous checkpoint. Use a path saved by"
+            ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
+        ),
+    )
+    parser.add_argument(
+        "--validation_epochs",
+        type=int,
+        default=5,
+        help="Run validation every X epochs.",
+    )
+    parser.add_argument(
+        "--validation_steps",
+        type=int,
+        default=2000,
+        help="Run validation every X steps.",
+    )
+    parser.add_argument(
+        "--tracker_project_name",
+        type=str,
+        default="minimax_h3_image",
+        help=(
+            "The `project_name` argument passed to Accelerator.init_trackers for"
+            " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
+        ),
+    )
+    parser.add_argument(
+        "--uniform_sampling", action="store_true", help="Whether or not to use uniform_sampling."
+    )
+    parser.add_argument(
+        "--enable_bucket", action="store_true", help="Whether enable bucket sample in datasets."
+    )
+    parser.add_argument(
+        "--random_hw_adapt", action="store_true", help="Whether enable random adapt height and width in datasets."
+    )
+    parser.add_argument(
+        "--image_sample_size",
+        type=int,
+        default=1024,
+        help="Square side of the training canvas; a multiple of 32, the model's VAE stride times its patch.",
+    )
+    parser.add_argument(
+        "--fix_sample_size",
+        type=int,
+        nargs=2,
+        default=None,
+        help="Fix Sample size [height, width] when using bucket and collate_fn.",
+    )
+    parser.add_argument(
+        "--min_generation_area",
+        type=int,
+        default=None,
+        help=(
+            "Area floor used by the validation samples only (the training canvas is the dataset size); defaults to "
+            "--image_sample_size ** 2 so validation stays on the resolution the run trains on."
+        ),
+    )
+    parser.add_argument(
+        "--transformer_path",
+        type=str,
+        default=None,
+        help=("If you want to load the weight from other transformers, input its path."),
+    )
+    parser.add_argument(
+        "--vae_path",
+        type=str,
+        default=None,
+        help=("If you want to load the weight from other vaes, input its path."),
+    )
+    parser.add_argument(
+        '--trainable_modules',
+        nargs='+',
         help='Enter a list of trainable modules'
     )
     parser.add_argument(
-        '--trainable_modules_low_learning_rate', 
-        nargs='+', 
+        '--trainable_modules_low_learning_rate',
+        nargs='+',
         default=[],
         help='Trainable module substrings for the low learning rate.'
+    )
+    parser.add_argument(
+        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
+    )
+    parser.add_argument(
+        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
+    )
+    parser.add_argument(
+        "--low_vram",
+        action="store_true",
+        help="Keep VAE and conditioner on CPU, move to GPU only while encoding.",
+    )
+    # MiniMax-H3-Image specific
+    parser.add_argument(
+        "--train_mode",
+        type=str,
+        default="t2i",
+        choices=["t2i", "edit"],
+        help="t2i (text only) or edit (the `source_file_path` of each sample conditions the generated image).",
+    )
+    parser.add_argument(
+        "--output_head_type", choices=("single",), default="single",
+        help="Training uses the shared single output projection; PDD heads are inference-only.",
     )
     parser.add_argument(
         "--abnormal_norm_clip_start",
@@ -389,160 +537,15 @@ def parse_args():
             "moves the training mass to the noisy end."
         ),
     )
-    parser.add_argument(
-        "--mixed_precision",
-        type=str,
-        default=None,
-        choices=["no", "fp16", "bf16"],
-        help=(
-            "Whether to use mixed precision. Choose between fp16 and bf16 (bfloat16). Bf16 requires PyTorch >="
-            " 1.10 and an Nvidia Ampere GPU. Default to the value of accelerate config of the current system or the"
-            " flag passed with the `accelerate.launch` command. Use this argument to override the accelerate config."
-        ),
-    )
-    parser.add_argument(
-        "--report_to",
-        type=str,
-        default="tensorboard",
-        help=(
-            'The integration to report the results and logs to. Supported platforms are `"tensorboard"`'
-            ' (default), `"wandb"` and `"comet_ml"`. Use `"all"` to report to all integrations.'
-        ),
-    )
-    parser.add_argument(
-        "--report_model_info", action="store_true", help="Whether or not to report more info about model (such as norm, grad)."
-    )
-    parser.add_argument(
-        "--logging_dir",
-        type=str,
-        default="logs",
-        help=(
-            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
-            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
-        ),
-    )
-    parser.add_argument(
-        "--checkpointing_steps",
-        type=int,
-        default=500,
-        help=(
-            "Save a checkpoint of the training state every X updates. These checkpoints are only suitable for resuming"
-            " training using `--resume_from_checkpoint`."
-        ),
-    )
-    parser.add_argument(
-        "--checkpoints_total_limit",
-        type=int,
-        default=None,
-        help=("Max number of checkpoints to store."),
-    )
-    parser.add_argument(
-        "--resume_from_checkpoint",
-        type=str,
-        default=None,
-        help=(
-            "Whether training should be resumed from a previous checkpoint. Use a path saved by"
-            ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
-        ),
-    )
-    parser.add_argument(
-        "--transformer_path",
-        type=str,
-        default=None,
-        help=("If you want to load the weight from other transformers, input its path."),
-    )
-    parser.add_argument(
-        "--vae_path",
-        type=str,
-        default=None,
-        help=("If you want to load the weight from other vaes, input its path."),
-    )
-    parser.add_argument(
-        "--use_deepspeed", action="store_true", help="Whether or not to use deepspeed."
-    )
-    parser.add_argument(
-        "--use_fsdp", action="store_true", help="Whether or not to use fsdp."
-    )
-    parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
-    # MiniMax-H3-Image specific
-    parser.add_argument(
-        "--train_mode",
-        type=str,
-        default="t2i",
-        choices=["t2i", "edit"],
-        help="t2i (text only) or edit (the `source_file_path` of each sample conditions the generated image).",
-    )
-    parser.add_argument(
-        "--image_sample_size",
-        type=int,
-        default=1024,
-        help="Square side of the training canvas; a multiple of 32, the model's VAE stride times its patch.",
-    )
-    parser.add_argument(
-        "--fix_sample_size",
-        type=int,
-        nargs=2,
-        default=None,
-        help="Fix Sample size [height, width] when using bucket and collate_fn.",
-    )
-    parser.add_argument(
-        "--min_generation_area",
-        type=int,
-        default=None,
-        help=(
-            "Area floor used by the validation samples only (the training canvas is the dataset size); defaults to "
-            "--image_sample_size ** 2 so validation stays on the resolution the run trains on."
-        ),
-    )
-    parser.add_argument(
-        "--low_vram",
-        action="store_true",
-        help="Keep VAE and conditioner on CPU, move to GPU only while encoding.",
-    )
-    parser.add_argument(
-        "--tracker_project_name",
-        type=str,
-        default="minimax_h3_image",
-        help=(
-            "The `project_name` argument passed to Accelerator.init_trackers for"
-            " more information see https://huggingface.co/docs/accelerate/v0.17.0/en/package_reference/accelerator#accelerate.Accelerator"
-        ),
-    )
-    parser.add_argument(
-        "--validation_prompts",
-        type=str,
-        default=None,
-        nargs="+",
-        help=("A set of prompts evaluated every `--validation_steps` / `--validation_epochs` and logged to `--report_to`."),
-    )
-    parser.add_argument(
-        "--validation_before_training", action="store_true",
-        help="Generate validation samples at step 0 before a new run, for comparison with later checkpoints.",
-    )
-    parser.add_argument(
-        "--validation_image_paths",
-        type=str,
-        default=None,
-        nargs="+",
-        help=("Reference images for the validation samples of an `--train_mode=edit` run, one per prompt."),
-    )
-    parser.add_argument(
-        "--validation_steps",
-        type=int,
-        default=2000,
-        help="Run validation every X steps.",
-    )
-    parser.add_argument(
-        "--validation_epochs",
-        type=int,
-        default=5,
-        help="Run validation every X epochs.",
-    )
 
     add_training_precision_args(parser)
     args = parser.parse_args()
-    if args.distributed_timeout < 1:
-        parser.error("--distributed_timeout must be positive")
+
+    if args.ema_decay is not None and not 0 <= args.ema_decay < 1:
+        parser.error("--ema_decay must be in [0, 1).")
+    if args.ema_start_step < 0:
+        parser.error("--ema_start_step must be non-negative.")
+
     if args.revision is not None or args.variant is not None:
         parser.error("Image training reads a local snapshot; download the desired revision or variant first")
     configure_training_precision(args)
@@ -829,11 +832,13 @@ def main():
             args.train_data_meta, args.train_data_dir,
             image_sample_size=args.image_sample_size, enable_bucket=args.enable_bucket,
         )
+        limit_train_samples(train_dataset, args.max_train_samples)
     else:
         train_dataset = ImageVideoDataset(
             args.train_data_meta, args.train_data_dir,
             image_sample_size=args.image_sample_size, enable_bucket=args.enable_bucket,
         )
+        limit_train_samples(train_dataset, args.max_train_samples)
 
     def worker_init_fn(_seed):
         _seed = _seed * 256
@@ -1252,7 +1257,7 @@ def main():
             # Checks if the accelerator has performed an optimization step behind the scenes
             if accelerator.sync_gradients:
                 if args.use_ema:
-                    ema_transformer.step(transformer.parameters())
+                    update_ema(ema_transformer, transformer.parameters(), global_step, args.ema_start_step, args.ema_decay)
                 progress_bar.update(1)
                 global_step += 1
                 accelerator.log({"train_loss": train_loss}, step=global_step)

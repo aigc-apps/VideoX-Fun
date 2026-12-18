@@ -314,6 +314,7 @@ bash scripts/sparkdiffusion/train_distill_wan2.2_low.sh
 | `--real_guidance_scale` | 冻结 dense teacher 的 CFG 尺度 | `5.0` |
 | `--init_rollout_path` | （低噪专家）用于滚动 rollout 分界起点 latent 的、已训练好的高噪学生 | 高噪蒸馏 ckpt |
 | `--learning_rate` / `--learning_rate_critic` | 生成器 / critic 学习率 | `2e-06` / `2e-06` |
+| `--critic_loss_type` | Critic 损失，`flow` 使用流匹配均方误差，`x0` 使用去噪样本均方误差 | `flow` |
 | `--checkpointing_steps` | 每 N 步保存 checkpoint | `200` |
 | `--max_grad_norm` | 梯度裁剪阈值 | `0.05` |
 | `--resume_from_checkpoint` | 续训路径或 `"latest"` | `latest` |

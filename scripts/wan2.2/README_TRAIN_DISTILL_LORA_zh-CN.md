@@ -330,6 +330,7 @@ accelerate launch --use_deepspeed --deepspeed_config_file config/zero_stage2_con
 | `--checkpointing_steps` | 每 N 步保存 checkpoint | 50 |
 | `--learning_rate` | 初始学习率(生成器) | 1e-05 |
 | `--learning_rate_critic` | 初始学习率(判别器) | 1e-05 |
+| `--critic_loss_type` | Critic 损失，`flow` 使用流匹配均方误差，`x0` 使用去噪样本均方误差。切换到 DFD 时保持所选损失。沿用旧版损失切换方式时，在切换步保存完整训练状态，并以 `--critic_loss_type x0` 续训。 | `flow` |
 | `--seed` | 随机种子 | 42 |
 | `--output_dir` | 输出目录 | `output_dir_wan2.2_distill_lora` |
 | `--gradient_checkpointing` | 激活重计算 | - |

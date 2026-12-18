@@ -210,7 +210,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --train_data_dir="$DATASET_NAME" \
   --train_data_meta="$DATASET_META_NAME" \
   --fix_sample_size 720 1280 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --video_sample_n_frames=25 \
   --train_batch_size=1 \
   --gradient_accumulation_steps=1 \
@@ -255,7 +255,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --from_scratch \
   --fix_sample_size 720 1280 \
   --video_sample_n_frames=25 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --learning_rate=5e-6 --lr_warmup_steps=200 --lr_min_ratio=0.2 \
   --use_ema --ema_decay=0.999 \
   --dataloader_num_workers=8 --checkpointing_steps=1000 \
@@ -273,7 +273,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --train_data_dir="$DATASET_NAME" \
   --train_data_meta="$DATASET_META_NAME" \
   --fix_sample_size 720 1280 --video_sample_n_frames=25 \
-  --video_sample_strides 1 2 3 \
+  --video_sample_stride 1 2 3 \
   --learning_rate=5e-6 --lr_warmup_steps=200 --lr_min_ratio=0.2 \
   --use_ema --ema_decay=0.999 \
   --dataloader_num_workers=8 --checkpointing_steps=1000 \
@@ -303,7 +303,7 @@ Values below describe the launcher configuration; they are not all Python CLI de
 | `--max_train_samples` | Limit the number of training examples; use all examples by default | `None` |
 | `--fix_sample_size` | Fixed `[height, width]`, overriding square `--video_sample_size` | `720 1280` |
 | `--enable_bucket` | Group clips by aspect ratio into variable-shape batches instead of the fixed canvas (off by default) | off |
-| `--video_sample_strides` | Choose one sampling stride per training clip | `1 2 3` |
+| `--video_sample_stride` | Use one fixed stride or choose one of several values per training clip | `1 2 3` |
 | `--video_sample_n_frames` | Training clip length, must be 4k+1 | 25 |
 | `--train_batch_size` / `--gradient_accumulation_steps` | Batch per device / gradient accumulation | 1 / 1 |
 | `--vae_mini_batch` | Official VAE encoding mini-batch size | 1 |
@@ -373,7 +373,7 @@ accelerate launch --mixed_precision="bf16" scripts/taehv/train_taehv_super.py \
   --train_data_meta="datasets/X-Fun-Videos-Demo/metadata_add_width_height.json" \
   --validation_data_meta="datasets/X-Fun-Videos-Demo/metadata_add_width_height.json" \
   --fix_sample_size 64 96 --video_sample_n_frames=5 --validation_n_frames=5 \
-  --video_sample_strides 1 --num_train_epochs=1 --lr_warmup_steps=0 \
+  --video_sample_stride 1 --num_train_epochs=1 --lr_warmup_steps=0 \
   --checkpointing_steps=1 --validation_steps=1 --validation_max_samples=1 \
   --dataloader_num_workers=0 --use_ema --ema_decay=0.999 \
   --output_dir="output_dir_taehv_w2.2_super_smoke"

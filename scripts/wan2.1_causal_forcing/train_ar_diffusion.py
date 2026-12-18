@@ -52,7 +52,8 @@ project_roots = [os.path.dirname(current_file_path), os.path.dirname(os.path.dir
 for project_root in project_roots:
     sys.path.insert(0, project_root) if project_root not in sys.path else None
 
-from videox_fun.data import (ASPECT_RATIO_512,
+from videox_fun.data import (limit_train_samples,
+                             ASPECT_RATIO_512,
                              AspectRatioBatchImageVideoSampler,
                              ImageVideoDataset, RandomSampler,
                              get_sample_transform, get_video_sample_length,
@@ -61,7 +62,10 @@ from videox_fun.models import (AutoencoderKLWan, WanT5EncoderModel,
                                WanTransformer3DModel,
                                WanTransformer3DModel_SelfForcing)
 from videox_fun.pipeline import WanSelfForcingPipeline
-from videox_fun.utils import (add_training_precision_args,
+from videox_fun.utils import (get_process_group_handlers, get_validation_scheduler,
+                              finite_float, positive_float, positive_int,
+                              preserve_validation_rng,
+                              add_training_precision_args,
                               defer_checkpoint_cleanup, register_checkpoint_hooks,
                               resume_from_checkpoint, save_checkpoint,
                               PauseAwareTqdm, build_trainable_optimizer_groups,
@@ -110,6 +114,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
             scheduler = FlowMatchEulerDiscreteScheduler(
                 **filter_kwargs(FlowMatchEulerDiscreteScheduler, scheduler_kwargs)
             )
+            scheduler = get_validation_scheduler(scheduler, args.validation_flow_shift)
             pipeline = WanSelfForcingPipeline(
                 vae=vae,
                 text_encoder=text_encoder,
@@ -133,14 +138,14 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, args, config, ac
                     height, width = args.video_sample_size, args.video_sample_size
                 sample = pipeline(
                     args.validation_prompts[i],
-                    num_frames = args.video_sample_n_frames,
+                    num_frames = args.validation_n_frames,
                     negative_prompt = args.negative_prompt,
                     height      = height,
                     width       = width,
                     generator   = generator,
                     guidance_scale = args.validation_guidance_scale,
                     num_inference_steps = args.validation_num_inference_steps,
-                    shift       = args.shift,
+                    shift       = args.validation_flow_shift or args.shift,
                     num_frame_per_block = args.num_frame_per_block,
                     independent_first_frame = args.independent_first_frame,
                     context_noise = 0,
@@ -198,6 +203,7 @@ def parse_args():
             "A csv containing the training data. "
         ),
     )
+    parser.add_argument("--max_train_samples", type=positive_int, default=None, help="First N samples (default: all).")
     parser.add_argument(
         "--validation_prompts",
         type=str,
@@ -242,6 +248,7 @@ def parse_args():
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
+    parser.add_argument("--distributed_timeout", type=positive_int, default=None, help="Process group timeout (s).")
     parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
@@ -372,15 +379,18 @@ def parse_args():
         default=2000,
         help="Run validation every X steps.",
     )
+    parser.add_argument("--validation_before_training", action="store_true", help="Run validation at step 0 on a new run.")
+    parser.add_argument("--validation_n_frames", type=positive_int, default=None, help="Defaults to the training clip length.")
+    parser.add_argument("--validation_flow_shift", type=positive_float, default=None, help="Validation flow shift.")
     parser.add_argument(
         "--validation_guidance_scale",
-        type=float,
+        type=finite_float,
         default=3.0,
         help="CFG scale used when sampling validation videos.",
     )
     parser.add_argument(
         "--validation_num_inference_steps",
-        type=int,
+        type=positive_int,
         default=50,
         help=(
             "Number of denoising steps used for validation. AR diffusion validation runs a"
@@ -544,6 +554,10 @@ def parse_args():
     )
     add_training_precision_args(parser)
     args = parser.parse_args()
+
+    if args.validation_n_frames is None:
+        args.validation_n_frames = args.video_sample_n_frames
+
     configure_training_precision(args)
     configure_gradient_checkpointing_save_on_cpu(args.gradient_checkpointing_save_on_cpu)
     parse_trainable_module_learning_rates(args, parser)
@@ -563,6 +577,7 @@ def main():
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
 
     accelerator = Accelerator(
+        kwargs_handlers=get_process_group_handlers(args.distributed_timeout),
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         mixed_precision=args.mixed_precision,
         log_with=args.report_to,
@@ -809,6 +824,7 @@ def main():
         image_sample_size=args.image_sample_size,
         enable_bucket=args.enable_bucket, enable_inpaint=False,
     )
+    limit_train_samples(train_dataset, args.max_train_samples)
 
     # Causal-Forcing needs at least one full block of latent frames per clip.
     # Enforce the matching pixel-frame minimum at video-read time so too-short
@@ -984,6 +1000,14 @@ def main():
     training_weights_table = training_weights_table.to(accelerator.device)
 
     epoch = first_epoch
+    if args.validation_before_training and global_step == 0 and args.validation_prompts:
+        with progress_bar.paused(), preserve_validation_rng(accelerator.device):
+            log_validation(
+                vae, text_encoder, tokenizer, transformer3d, args, config, accelerator, weight_dtype,
+                global_step,
+            )
+        accelerator.wait_for_everyone()
+
     for epoch in range(first_epoch, args.num_train_epochs):
         if global_step >= args.max_train_steps:
             break
@@ -1161,7 +1185,7 @@ def main():
                             torch.cuda.ipc_collect()
                         logger.info(f"Saved state to {save_path}")
 
-                if args.validation_prompts is not None and global_step % args.validation_steps == 0:
+                if args.validation_steps > 0 and args.validation_prompts is not None and global_step % args.validation_steps == 0:
                     with progress_bar.paused():
                         log_validation(
                             vae,

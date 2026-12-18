@@ -318,13 +318,12 @@ accelerate launch --mixed_precision="bf16" \
 | `--training_with_video_token_length` | 按 token 长度训练，支持任意分辨率 | - |
 | `--uniform_sampling` | 均匀时间步采样（推荐） | - |
 | `--low_vram` | VAE 与 conditioner 常驻 CPU，仅在编码时搬上 GPU | - |
-| `--offload_every_step` | 每步之间将 transformer 在 CPU 间搬运（适用于远小于 62 GB 的显卡） | - |
 | `--resume_from_checkpoint` | 断点续训路径，使用 `"latest"` 自动选择最新 checkpoint | `latest` |
 | `--validation_steps` | 每 N 步执行一次验证 | 100 |
 | `--validation_epochs` | 每 N 个 epoch 执行一次验证 | 500 |
 | `--validation_prompts` | 验证用提示词 | `"1girl, ..."` |
 | `--validation_paths` | 验证用管控视频路径 | `"asset/pose.mp4"` |
-| `--validation_sampling_steps` | 验证采样循环的去噪步数 | 50 |
+| `--validation_num_inference_steps` | 验证采样循环的去噪步数 | 50 |
 | `--use_8bit_adam` | 使用 8-bit Adam 优化器以节省显存 | - |
 
 **训练配方说明**：
@@ -344,7 +343,7 @@ accelerate launch --mixed_precision="bf16" \
 | `--validation_epochs` | 每 N 个 epoch 执行一次验证 | 5 |
 | `--validation_prompts` | 验证视频生成所用提示词 | None |
 | `--validation_paths` | 验证用管控视频路径 | None |
-| `--validation_sampling_steps` | 验证采样循环的去噪步数 | 50 |
+| `--validation_num_inference_steps` | 验证采样循环的去噪步数 | 50 |
 
 **验证示例**：
 

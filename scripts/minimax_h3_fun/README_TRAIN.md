@@ -318,13 +318,12 @@ accelerate launch --mixed_precision="bf16" \
 | `--training_with_video_token_length` | Train by token length for arbitrary resolution | - |
 | `--uniform_sampling` | Uniform timestep sampling (recommended) | - |
 | `--low_vram` | Keep VAE and conditioner on CPU, move to GPU only while encoding | - |
-| `--offload_every_step` | Move the transformer through CPU between steps (cards far below 62 GB) | - |
 | `--resume_from_checkpoint` | Resume training path, use `"latest"` for auto-selection | `latest` |
 | `--validation_steps` | Validate every N steps | 100 |
 | `--validation_epochs` | Validate every N epochs | 500 |
 | `--validation_prompts` | Validation prompts | `"1girl, ..."` |
 | `--validation_paths` | Validation control video paths | `"asset/pose.mp4"` |
-| `--validation_sampling_steps` | Number of denoising steps of the validation sampling loop | 50 |
+| `--validation_num_inference_steps` | Number of denoising steps of the validation sampling loop | 50 |
 | `--use_8bit_adam` | Use 8-bit Adam optimizer to save memory | - |
 
 **Training recipe notes**:
@@ -344,7 +343,7 @@ You can configure validation parameters to periodically generate test videos dur
 | `--validation_epochs` | Validate every N epochs | 5 |
 | `--validation_prompts` | Prompts for validation video generation | None |
 | `--validation_paths` | Control video paths for validation | None |
-| `--validation_sampling_steps` | Denoising steps of the validation sampling loop | 50 |
+| `--validation_num_inference_steps` | Denoising steps of the validation sampling loop | 50 |
 
 **Validation Example**:
 

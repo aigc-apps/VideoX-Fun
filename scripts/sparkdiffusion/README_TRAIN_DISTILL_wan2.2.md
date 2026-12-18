@@ -314,6 +314,7 @@ An opt-in `--tdm` switch replaces the plain-DMD student loss with **TDM** (Traje
 | `--real_guidance_scale` | CFG scale of the frozen dense teacher | `5.0` |
 | `--init_rollout_path` | (low expert) trained high student used to roll the rollout's boundary start latent | high-distill ckpt |
 | `--learning_rate` / `--learning_rate_critic` | Generator / critic learning rate | `2e-06` / `2e-06` |
+| `--critic_loss_type` | Critic loss. Use `flow` for flow matching MSE or `x0` for clean sample MSE. | `flow` |
 | `--checkpointing_steps` | Save checkpoint every N steps | `200` |
 | `--max_grad_norm` | Gradient clipping threshold | `0.05` |
 | `--resume_from_checkpoint` | Resume path or `"latest"` | `latest` |

@@ -6,7 +6,7 @@ Rewritten from the single-GPU `encode_prompts.py` to follow the repository's pre
 `.safetensors` (never `.pt` / LMDB), `wait_for_everyone`, then rank0 writes an `outputs.json` that
 `ImageVideoSafetensorsDataset` consumes. Each entry holds the exact keys `FL2VATrajectory.reset` reads —
 `prompt_embeds` (`hidden_states[MINIMAX_H3_TEXT_ENCODER_LAYER]`) and `text_token_tags` — so the ~62 GB conditioner
-stays out of the PDD training run under `--enable_preprocess_training`.
+is only needed for prompt validation when `--enable_preprocess_training` is set.
 
     accelerate launch --mixed_precision="bf16" scripts/minimax_h3/generate_prompt_cache.py \
         --pretrained_model_name_or_path=models/Diffusion_Transformer/MiniMax-H3 \
@@ -16,8 +16,8 @@ stays out of the PDD training run under `--enable_preprocess_training`.
 `--train_data_meta` is the official demo dataset's annotation JSON (never an ad-hoc prompt set). PDD is
 data-free, so only its `text` captions are read — the `file_path` / `audio_path` / `control_file_path` / `width` /
 `height` fields the audio-visual dataset carries are ignored here. `load_prompts` also accepts a bare list of prompt
-strings or `{"prompt": ...}` records. Data-free PDD has no train/val split: cache once and point both
-`--train_data_meta` and `--val_data_meta` of `train_pdd_lora.py` at the same `outputs.json`.
+strings or `{"prompt": ...}` records. Pass the generated `outputs.json` to `train_pdd_lora.py` via `--train_data_meta`.
+For validation, pass text directly via `--validation_prompts`.
 """
 
 import argparse
