@@ -50,7 +50,6 @@ Windows 的详细信息：
 - pytorch: torch2.2.0
 - CUDA: 11.8 & 12.1
 - CUDNN: 8+
-- GPU： Nvidia-3060 12G & Nvidia-3090 24G
 
 Linux 的详细信息：
 - 操作系统 Ubuntu 20.04, CentOS
@@ -58,7 +57,6 @@ Linux 的详细信息：
 - pytorch: torch2.2.0
 - CUDA: 11.8 & 12.1
 - CUDNN: 8+
-- GPU：Nvidia-V100 16G & Nvidia-A10 24G & Nvidia-A100 40G & Nvidia-A100 80G & Nvidia-H800 80G 
 
 **方式一：使用requirements.txt**
 

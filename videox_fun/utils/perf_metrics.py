@@ -78,12 +78,6 @@ import torch
 # devices with a published dense figure are listed; an unmatched device reports no MFU rather than a made-up one,
 # and `VIDEOX_PERF_PEAK_TFLOPS` covers anything missing.
 _PEAK_TFLOPS_BF16 = {
-    "A100": 312.0,
-    "A800": 312.0,
-    "H100": 989.0,
-    "H800": 989.0,
-    "H20": 148.0,
-    "L20": 119.5,
     "RTX 4090": 165.2,
 }
 
