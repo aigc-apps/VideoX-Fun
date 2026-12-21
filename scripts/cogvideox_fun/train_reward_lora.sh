@@ -32,7 +32,7 @@ accelerate launch --num_processes=1 --mixed_precision="bf16" scripts/cogvideox_f
   --reward_fn_kwargs='{"version": "v2.1"}' \
   --backprop
 
-# Training command for CogVideoX-Fun-V1.1-2b-InP-HPS2.1.safetensors (with 8 A100 GPUs)
+# Training command for CogVideoX-Fun-V1.1-2b-InP-HPS2.1.safetensors
 # accelerate launch --num_processes=8 --mixed_precision="bf16" --use_deepspeed --deepspeed_config_file config/zero_stage2_config.json scripts/cogvideox_fun/train_reward_lora.py \
 #   --pretrained_model_name_or_path=$MODEL_NAME \
 #   --rank=128 \

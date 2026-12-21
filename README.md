@@ -50,7 +50,6 @@ The detailed of Windows:
 - pytorch: torch2.2.0
 - CUDA: 11.8 & 12.1
 - CUDNN: 8+
-- GPU： Nvidia-3060 12G & Nvidia-3090 24G
 
 The detailed of Linux:
 - OS: Ubuntu 20.04, CentOS
@@ -58,7 +57,6 @@ The detailed of Linux:
 - pytorch: torch2.2.0
 - CUDA: 11.8 & 12.1
 - CUDNN: 8+
-- GPU：Nvidia-V100 16G & Nvidia-A10 24G & Nvidia-A100 40G & Nvidia-A100 80G
 
 We need about 60GB available on disk (for saving weights), please check!
 

@@ -41,25 +41,6 @@ import triton.language as tl
 # Source: hao-ai-lab/fastvideo `fastvideo_kernel` 0.3.5, file
 # python/fastvideo_kernel/triton_kernels/block_sparse_attn_triton.py, lines 11-166 and 703-752.
 # It replaces the hand-written `_attn_fwd_varlen` that used to live further down this module.
-#
-# Why vendored: upstream's compiled sm90 CUDA kernel (`fastvideo_kernel._C`) ships only cp312 /
-# torch==2.12.0 wheels, so it is not installable here (we run torch 2.7.0 / py3.10), whereas its
-# pure-Triton tile-64 block-sparse forward runs as-is with no build step. A kernel-level micro-bench
-# on the Wan VSA workload (seq 33390, 672 tiles, sparsity 0.8, bf16, H800) measured this forward at
-# 6.31 ms/call vs `_attn_fwd_varlen` at 13.48 ms/call (2.14x), with identical output (rel_l2
-# 6.2e-5). The wins are @triton.autotune over num_stages/num_warps, tl.make_block_ptr + tl.advance
-# loads, a fused tl.dot(p, v, acc) accumulate, and a per-query-tile variable kv-block count (vs a
-# uniform-MAXK loop over a dummy-padded tile).
-#
-# Deviations from upstream, listed so a diff against the sdist still audits this block:
-#   1. its `import torch / triton / triton.language`, and its SPARSE-ADDITION `import math`, are
-#      hoisted to this module's top import block -- same names, no behavioural change, and the
-#      two `SPARSE ADDITION BEGIN/END` banner comments upstream wrapped around that import are
-#      dropped with it (the one around `@triton.autotune` below is kept);
-#   2. the inner dot's `p.to(tl.bfloat16)` is `p.to(v.dtype)` here, because our varlen path and
-#      its fp32 oracle tests must not be forced to bf16 (output identical when v IS bf16).
-# Everything else between the BEGIN/END markers is byte-identical to upstream. Our own backward
-# (`_attn_bwd_*_varlen`) is untouched by this block: it supplies the forward only.
 configs = [
     triton.Config({'BLOCK_M': BM, 'BLOCK_N': BN}, num_stages=s, num_warps=w) \
     for BM in [64]\

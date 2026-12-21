@@ -64,7 +64,6 @@ sample_size         = [1728, 992]
 # Use torch.float16 if GPU does not support torch.bfloat16
 # Some graphics cards, such as v100, 2080ti, do not support torch.bfloat16
 weight_dtype        = torch.bfloat16
-# Set to True on A100/V100 to dequantize MXFP4 GPT-OSS weights.
 dequantize_mxfp4    = False
 prompt              = "1girl, black_hair, brown_eyes, earrings, freckles, grey_background, jewelry, lips, long_hair, looking_at_viewer, nose, piercing, realistic, red_lips, solo, upper_body"
 negative_prompt     = " "
