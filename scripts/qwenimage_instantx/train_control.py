@@ -1261,7 +1261,12 @@ def main():
         from functools import partial
 
         from videox_fun.dist import shard_model
-        shard_fn = partial(shard_model, device_id=accelerator.device, param_dtype=weight_dtype, module_to_wrapper=text_encoder.language_model.layers)
+        language_model = (
+            text_encoder.model.language_model
+            if hasattr(getattr(text_encoder, "model", None), "language_model")
+            else text_encoder.language_model
+        )
+        shard_fn = partial(shard_model, device_id=accelerator.device, param_dtype=weight_dtype, module_to_wrapper=language_model.layers)
         text_encoder = shard_fn(text_encoder)
 
     # Move text_encode and vae to gpu and cast to weight_dtype
